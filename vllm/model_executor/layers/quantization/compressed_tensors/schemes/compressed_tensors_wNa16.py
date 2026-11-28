@@ -13,6 +13,8 @@ from vllm.distributed.utils import verify_group_size_divides_partition
 from vllm.logger import init_logger
 from vllm.model_executor.determinism.batch_invariant import matmul_batch_invariant
 from vllm.model_executor.kernels.linear import (
+    HummingLinearKernel,
+    MarlinLinearKernel,
     MPLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
@@ -73,7 +75,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         layer_name: str | None = None,
         codebook: str | None = None,
     ):
-        self.codebook = codebook  # lab: "iq4nl7" -> Humming Iq4nl7Type (table dequant)
+        self.codebook = codebook
         self.num_bits = num_bits
         self.pack_factor = Fraction(32, num_bits)
         self.strategy = strategy
@@ -83,7 +85,7 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         # Marlin picks its tiling and K-split from the number of tokens, so its
         # results depend on the batch size. In batch-invariant mode keep the
         # checkpoint layout, unpack the weight and use the batch-invariant matmul.
-        self.use_batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self.use_batch_invariant = envs.VLLM_BATCH_INVARIANT and codebook is None
         self.kernel: MPLinearKernel | None = None
 
         if self.group_size == -1 and self.strategy != "channel":
@@ -105,6 +107,9 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                 f"num_bits = {num_bits}. Supported: "
                 f"{list(WNA16_ZP_SUPPORTED_TYPES_MAP)}"
             )
+
+        if codebook is not None and (num_bits != 4 or not symmetric):
+            raise ValueError(f"Codebook {codebook} requires symmetric 4-bit weights.")
 
         self.quant_type = (
             WNA16_ZP_SUPPORTED_TYPES_MAP[num_bits]
@@ -154,13 +159,20 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
 
         chosen: type[MPLinearKernel] | None
         try:
-            chosen = choose_mp_linear_kernel(mp_linear_kernel_config)
+            if self.codebook is None:
+                chosen = choose_mp_linear_kernel(mp_linear_kernel_config)
+            else:  # Alex_C.T codebook weights exist only in the lab Humming kernels
+                chosen = choose_mp_linear_kernel(
+                    mp_linear_kernel_config, required_kernel=HummingLinearKernel
+                )
         except ValueError:
-            if not self.use_batch_invariant:
+            if not self.use_batch_invariant or self.codebook is not None:
                 raise
             chosen = None
-        use_fallback = self.use_batch_invariant and (
-            chosen is None or not chosen.supports_batch_invariance()
+        use_fallback = (
+            self.use_batch_invariant
+            and self.codebook is None
+            and (chosen is None or not chosen.supports_batch_invariance())
         )
         kernel_type = None if use_fallback else chosen
         backend_name = (
@@ -251,13 +263,6 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
         )
 
         if self.codebook is not None:
-            from vllm.model_executor.kernels.linear.mixed_precision.humming import HummingLinearKernel
-
-            if kernel_type is not HummingLinearKernel or self.num_bits != 4 or not self.symmetric:
-                raise ValueError(
-                    f"codebook {self.codebook} weights need 4-bit symmetric layers on Humming, got {backend_name}; "
-                    "set --kernel-config '{\"linear_backend_per_quant\": {\"mixed_precision\": \"humming\"}}'"
-                )
             layer._lab_codebook = self.codebook
         layer.register_parameter("weight_packed", weight)
         layer.register_parameter("weight_scale", weight_scale)
