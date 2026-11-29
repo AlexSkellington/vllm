@@ -52,6 +52,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     h,
     h0,
     ht,
+    initial_state_indices,
+    initial_state_mask,
     cu_seqlens,
     chunk_offsets,
     T,
@@ -64,6 +66,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_G: tl.constexpr,
     USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
+    INDEXED_INITIAL_STATE: tl.constexpr,
+    INITIAL_STATE_ROW_STRIDE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -106,13 +110,20 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_k = Hg * K
     stride_w = H * K
     if USE_INITIAL_STATE:
-        h0 = h0 + i_nh.to(tl.int64) * V * K
+        if INDEXED_INITIAL_STATE:
+            row = tl.load(initial_state_indices + i_n).to(tl.int64)
+            h0 = h0 + row * INITIAL_STATE_ROW_STRIDE + i_h * V * K
+        else:
+            h0 = h0 + i_nh.to(tl.int64) * V * K
     if STORE_FINAL_STATE:
         ht = ht + i_nh.to(tl.int64) * V * K
 
-    # load initial state
+    # Load the cached state directly for existing sequences.
     o_v = i_v * BV + tl.arange(0, BV)
     m_v = o_v < V
+    m_v_initial = m_v
+    if INDEXED_INITIAL_STATE:
+        m_v_initial = m_v & tl.load(initial_state_mask + i_n)
     o_k1 = tl.arange(0, 64)
     m_k1 = o_k1 < K
     o_k2 = 64 + o_k1
@@ -123,19 +134,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     m_k4 = o_k4 < K
     if USE_INITIAL_STATE:
         p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
-        m_h0_1 = m_v[:, None] & m_k1[None, :]
+        m_h0_1 = m_v_initial[:, None] & m_k1[None, :]
         b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
         if K > 64:
             p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
-            m_h0_2 = m_v[:, None] & m_k2[None, :]
+            m_h0_2 = m_v_initial[:, None] & m_k2[None, :]
             b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
         if K > 128:
             p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
-            m_h0_3 = m_v[:, None] & m_k3[None, :]
+            m_h0_3 = m_v_initial[:, None] & m_k3[None, :]
             b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
         if K > 192:
             p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
-            m_h0_4 = m_v[:, None] & m_k4[None, :]
+            m_h0_4 = m_v_initial[:, None] & m_k4[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # main recurrence
@@ -292,6 +303,8 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     use_exp2: bool = False,
+    initial_state_indices: torch.Tensor | None = None,
+    initial_state_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
@@ -330,6 +343,8 @@ def chunk_gated_delta_rule_fwd_h(
         h=h,
         h0=initial_state,
         ht=final_state,
+        initial_state_indices=initial_state_indices,
+        initial_state_mask=initial_state_mask,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         T=T,
@@ -339,5 +354,9 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         USE_EXP2=use_exp2,
+        INDEXED_INITIAL_STATE=initial_state_indices is not None,
+        INITIAL_STATE_ROW_STRIDE=(
+            initial_state.stride(0) if initial_state_indices is not None else 0
+        ),
     )
     return h, v_new, final_state

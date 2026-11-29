@@ -33,6 +33,8 @@ def chunk_gated_delta_rule_fwd(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
+    initial_state_indices: torch.Tensor | None = None,
+    initial_state_mask: torch.Tensor | None = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -68,6 +70,8 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_offsets=chunk_offsets,
+        initial_state_indices=initial_state_indices,
+        initial_state_mask=initial_state_mask,
     )
     o = chunk_fwd_o(
         q=q,
@@ -243,3 +247,40 @@ def chunk_gated_delta_rule(
         core_attn_out,
     )
     return o, final_state
+
+
+@torch.compiler.disable
+def indexed_chunk_gated_delta_rule(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    initial_state_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    core_attn_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # The cache's rows may be spaced by a larger hybrid KV page. Avoid
+    # materializing the entire cache as a contiguous tensor.
+    _, out, _, final_state, *_ = chunk_gated_delta_rule_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=k.shape[-1] ** -0.5,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        core_attn_out=core_attn_out,
+        initial_state_indices=initial_state_indices.contiguous(),
+        initial_state_mask=initial_state_mask.contiguous(),
+    )
+    assert final_state is not None
+    return out, final_state

@@ -12,6 +12,14 @@ lab (:8081) --> vllm-direct.service  /opt/vllm/vllm_gateway.py   (llama.cpp-comp
            ExecStartPost: /usr/local/bin/vllm-envcheck   (expectations in /opt/vllm/engine.expect)
 ```
 
+## SM86 short GDN prefill
+
+On SM86, short Qwen GDN prefills using Triton/FLA can read recurrent state
+directly from padded cache pages. This uses the existing chunked arithmetic
+and skips a gather and zero-fill before the chunk kernel. Checkpoint-writing
+steps and batches with more than 64 prefill tokens use the standard path.
+Set `LAB_SM86_GDN_INDEXED_PREFILL=0` to disable the indexed path.
+
 ## Files
 
 | Path | What |
