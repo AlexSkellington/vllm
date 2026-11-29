@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""lab-fork-vllm weekly|deploy|build REF [--check-only] (AS1 CT100; 2026-11-14, Claude)
+The fork AlexSkellington/vllm is the source of truth for our vLLM patches (branch `lab` = an upstream main commit +
+our Python patches under vllm/ + a snapshot of the engine/gateway/scripts/units under lab/).
+
+A production venv for any lab commit H: base B = merge-base(H, upstream main); fresh uv venv with the exact wheel of B
+(nightly/cu132 index, else the per-commit index wheels.vllm.ai/<B>/), then every vllm/ file that H changes vs B is
+written over the installed package. Venv: /root/vllm-venv-lab-<H9> (file LAB-COMMIT inside).
+
+weekly (Sun 06:00): newest nightly commit N; merge N into auto/nightly-<N9> on top of lab (merge, not rebase);
+    conflict -> alert with files; build its venv; run the AS1 Ampere gate against production. Push and send a PR
+    link only after qualification. The benchmark restores production and the manual-stop guards.
+deploy (every 20 min): when lab's head on GitHub changes (= the owner merged a PR): build its venv, point
+    /opt/vllm/vllm-engine.sh + engine.expect at it only after AS1 SM86 qualification, then restart and wait for
+    vllm-envcheck + vllm-postcheck; any failure restores the previous files and venv. Tags deployed/as1/<stamp>.
+    The first run only records the current head.
+Logs /var/log/lab-fork/, state /var/lib/lab-fork/, lock /run/lock/lab-heavy.lock."""
+import fcntl, glob, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else "weekly"
+CHECK_ONLY = "--check-only" in sys.argv
+REPO = "AlexSkellington/vllm"; BRANCH = "lab"; F = "/root/vllm-fork"
+ENGINE_SH = "/opt/vllm/vllm-engine.sh"; EXPECT = "/opt/vllm/engine.expect"; ROLLBACK = "/opt/vllm/rollback-venv.env"
+GUARDS = ["/etc/systemd/system/vllm-engine.service.d/70-manual-stop-guard.conf",
+          "/etc/systemd/system/vllm-direct.service.d/70-manual-stop-guard.conf"]
+STATE = "/var/lib/lab-fork"; os.makedirs(STATE, exist_ok=True); os.makedirs("/var/log/lab-fork", exist_ok=True)
+STAMP = time.strftime("%Y%m%d-%H%M")
+LOG = open(f"/var/log/lab-fork/vllm-{MODE}-{time.strftime('%Y%m%d')}.log", "a")
+
+
+def log(m):
+    line = time.strftime("%H:%M:%S ") + m; print(line, flush=True); LOG.write(line + "\n"); LOG.flush()
+
+
+def notify(title, body, prio="3", tags="package"):
+    if CHECK_ONLY:   # dry runs never alert
+        log(f"(check-only, not sent) {title}: {body[:300]}"); return
+    subprocess.run(["/usr/local/sbin/lab-notify", title, body[:3800], prio, tags], timeout=30)
+
+
+def sh(cmd, timeout=None, check=False):
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+    LOG.write(f"$ {cmd[:240]}\n{r.stdout[-6000:]}{r.stderr[-3000:]}\n"); LOG.flush()
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{cmd[:120]}: {(r.stderr or r.stdout)[-600:]}")
+    return r
+
+
+def git(args, **kw):
+    return sh(f"git -C {F} {args}", **kw)
+
+
+def expect():
+    return dict(l.strip().split("=", 1) for l in open(EXPECT) if re.match(r"^[A-Z_]+=", l))
+
+
+def prod_venv():
+    return re.search(r"exec\s+(/root/vllm-venv[\w.-]*)/bin/vllm", open(ENGINE_SH).read()).group(1)
+
+
+def site(venv):
+    return glob.glob(f"{venv}/lib/python3*/site-packages")[0]
+
+
+def dist_version(venv, pkg):
+    d = glob.glob(f"{site(venv)}/{pkg}-*.dist-info")
+    return re.sub(rf"^{pkg}-|\.dist-info$", "", os.path.basename(d[0])) if d else ""
+
+
+def prepare_clone():
+    git(f"remote get-url upstream >/dev/null 2>&1 || git -C {F} remote add upstream https://github.com/vllm-project/vllm.git", check=True)
+    git(f"remote get-url origin >/dev/null 2>&1 || git -C {F} remote add origin https://github.com/{REPO}.git")
+    git(f"remote set-url origin https://github.com/{REPO}.git; git -C {F} remote set-url --push origin git@github-vllm:{REPO}.git")
+    git("fetch -q upstream main", timeout=1800, check=True)
+    git("fetch -q origin '+refs/heads/*:refs/remotes/origin/*'", timeout=900)
+
+
+def wheel_version(base):
+    for idx in ("https://wheels.vllm.ai/nightly/cu132/vllm/", f"https://wheels.vllm.ai/{base}/cu132/vllm/", f"https://wheels.vllm.ai/{base}/vllm/"):
+        try:
+            html = urllib.request.urlopen(idx, timeout=60).read().decode()
+        except Exception:
+            continue
+        for v in re.findall(r"vllm-([0-9][^-\"<]*)-cp\d+-abi3-manylinux[^\"<]*x86_64\.whl", html):
+            v = urllib.parse.unquote(v)
+            if v.endswith("+g" + base[:9]):
+                return v
+    return None
+
+
+def build_venv(head):
+    """Production-style venv for lab commit HEAD; returns (venv, version, base) or raises."""
+    head = git(f"rev-parse --verify {head}^{{commit}}", check=True).stdout.strip()
+    venv = f"/root/vllm-venv-lab-{head[:9]}"
+    base = git(f"merge-base {head} upstream/main", check=True).stdout.strip()
+    if os.path.exists(f"{venv}/LAB-COMMIT") and open(f"{venv}/LAB-COMMIT").read().split()[0] == head:
+        return venv, dist_version(venv, "vllm"), base
+    ver = wheel_version(base)
+    if not ver:
+        raise RuntimeError(f"no published wheel for upstream {base[:9]} (nightly/cu132 or per-commit index)")
+    shutil.rmtree(venv, ignore_errors=True)
+    sh(f"cd /root && /root/.local/bin/uv venv -q --python 3.12 {venv}", check=True, timeout=600)
+    uv = "/root/.local/bin/uv"
+    idx = (f"--extra-index-url https://wheels.vllm.ai/nightly/cu132 --extra-index-url https://wheels.vllm.ai/{base}/cu132 "
+           f"--extra-index-url https://wheels.vllm.ai/{base}/ --index-strategy unsafe-best-match")
+    # 1st try: production's exact package set as constraints (a lab-only change gets an identical environment; the
+    # cu132 torch index no longer serves production's torchaudio 2.11.0+cpu, so pin indexes explicitly here).
+    # Fallback: a fresh resolve for a nightly whose requirements moved.
+    cons = f"/var/lib/lab-fork/prod-constraints.txt"
+    sh(f"{uv} pip freeze --python {prod_venv()}/bin/python | grep -v -E '^(vllm==|-e )' > {cons}", check=True)
+    pinned = sh(f"{uv} pip install -q --python {venv}/bin/python 'vllm=={ver}' --pre -c {cons} {idx} "
+                f"--extra-index-url https://download.pytorch.org/whl/cu132 --extra-index-url https://download.pytorch.org/whl/cpu", timeout=3600)
+    if pinned.returncode != 0:
+        log("production pins do not fit this vllm; fresh resolve")
+        sh(f"{uv} pip install -q --python {venv}/bin/python 'vllm=={ver}' --pre {idx} --torch-backend=cu132", check=True, timeout=3600)
+    sp = site(venv)
+    changed = git(f"diff --no-renames --name-status {base} {head} -- vllm/", check=True).stdout.splitlines()
+    for line in changed:
+        st, path = line.split("\t", 1)
+        dst = os.path.join(sp, path)
+        if st == "D":
+            if os.path.exists(dst):
+                os.remove(dst)
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        # 2026-11-23: uv installs hardlinks from its cache; writing in place rewrote that inode in EVERY venv (and the
+        # cached wheel), so old rollback venvs silently carried new lab code. Unlink first = private copy.
+        if os.path.lexists(dst):
+            os.remove(dst)
+        with open(dst, "wb") as fh:
+            fh.write(subprocess.run(["git", "-C", F, "show", f"{head}:{path}"], capture_output=True, check=True).stdout)
+    # 2026-11-17: top-level lab modules outside vllm/ (e.g. the --logits-processors plugin lab_llama_samplers) live in
+    # /opt/vllm and are linked into production's site-packages by hand; mirror every such link, or the engine fails at
+    # start ("Failed to load 0th LogitsProcessor plugin ... No module named").
+    psp = site(prod_venv())
+    for name in sorted(os.listdir(psp)):
+        src = os.path.join(psp, name)
+        if os.path.islink(src) and os.readlink(src).startswith("/opt/vllm/") and not os.path.lexists(os.path.join(sp, name)):
+            os.symlink(os.readlink(src), os.path.join(sp, name)); log(f"linked {name} -> {os.readlink(src)}")
+    sh(f"{venv}/bin/python -c 'import vllm' 2>&1 | tail -3", timeout=600)
+    open(f"{venv}/LAB-COMMIT", "w").write(f"{head} base={base} vllm={ver} files={len(changed)}\n")
+    log(f"venv {venv}: vllm {ver} + {len(changed)} lab file(s) from {head[:9]}")
+    return venv, ver, base
+
+
+def set_guards(lift):
+    for g in GUARDS:
+        bak = g + ".lab-fork"
+        if lift and os.path.exists(g):
+            shutil.move(g, bak)
+        elif not lift and os.path.exists(bak):
+            shutil.move(bak, g)
+    sh("systemctl daemon-reload")
+
+
+def wait_engine(timeout=900):
+    t = time.time()
+    while time.time() - t < timeout:
+        try:
+            if json.load(urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=5))["data"]:
+                return True
+        except Exception:
+            pass
+        time.sleep(5)
+    return False
+
+
+def checks_pass():
+    t = time.time()   # vllm-postcheck is started by the engine unit (ExecStartPost, no-block); wait for its result
+    while time.time() - t < 900 and sh("systemctl is-active vllm-postcheck.service").stdout.strip() in ("activating", "active"):
+        time.sleep(5)
+    post = sh("systemctl show -p Result --value vllm-postcheck.service").stdout.strip() == "success"
+    env = sh("systemctl is-active vllm-engine.service").stdout.strip() == "active"
+    return post and env, sh("journalctl -u vllm-postcheck -u vllm-engine -n 15 --no-pager -o cat").stdout[-1200:]
+
+
+def switch_to(venv, ver):
+    cur = prod_venv(); s = open(ENGINE_SH).read()
+    open(ENGINE_SH, "w").write(s.replace(cur + "/", venv + "/"))
+    e = open(EXPECT).read()
+    e = re.sub(r"(?m)^VENV=.*$", f"VENV={venv}", e)
+    e = re.sub(r"(?m)^VLLM_VERSION=.*$", f"VLLM_VERSION={ver}", e)
+    e = re.sub(r"(?m)^TORCH_VERSION=.*$", f"TORCH_VERSION={dist_version(venv, 'torch')}", e)
+    open(EXPECT, "w").write(e)
+    sh("systemctl daemon-reload; systemctl restart vllm-engine; systemctl start vllm-direct", timeout=600)
+
+
+def ampere_gate(candidate, head):
+    import shlex
+
+    control = prod_venv()
+    tag = f"ampere-{head[:9]}-{time.time_ns()}"
+    command = shlex.join([control + "/bin/python", "/root/vllm-upgrade/venv_ab.py",
+                          candidate, tag, "--ampere"])
+    result = sh("exec " + command, timeout=3600)
+    lines = [line.removeprefix("AMPERE_GATE ") for line in result.stdout.splitlines()
+             if line.startswith("AMPERE_GATE ")]
+    if len(lines) != 1:
+        raise RuntimeError((result.stderr or result.stdout)[-1400:] or "missing Ampere report")
+    report = json.loads(lines[0])
+    if report["candidate"] != candidate or report["control"] != control:
+        raise RuntimeError("Ampere report does not match the deployment venvs")
+    if result.returncode not in (0, 2) or (result.returncode == 0) != report["passed"]:
+        raise RuntimeError("Ampere report and process status disagree")
+    log(f"Ampere {'passed' if report['passed'] else 'blocked'} {head[:9]}: "
+        f"/root/vllm-upgrade/venv-ab-{tag}/ampere-gate.json")
+    return report
+
+
+lock = None
+if MODE == "deploy":
+    rem = subprocess.run(["git", "ls-remote", f"https://github.com/{REPO}.git", f"refs/heads/{BRANCH}"],
+                         capture_output=True, text=True, timeout=60).stdout.split()
+    known0 = open(f"{STATE}/vllm-deployed").read().strip() if os.path.exists(f"{STATE}/vllm-deployed") else ""
+    if not rem or (known0 and rem[0] == known0):
+        sys.exit(0)
+lock = open("/run/lock/lab-heavy.lock", "w")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    log("another heavy lab job is running; skipped"); sys.exit(0)
+prepare_clone()
+
+if MODE == "build":   # manual: lab-fork-vllm build REF
+    print(build_venv(sys.argv[2])); sys.exit(0)
+
+if MODE == "deploy":
+    head = git(f"rev-parse origin/{BRANCH}", check=True).stdout.strip()
+    known = open(f"{STATE}/vllm-deployed").read().strip() if os.path.exists(f"{STATE}/vllm-deployed") else ""
+    if not known:
+        open(f"{STATE}/vllm-deployed", "w").write(head)
+        log(f"first run: recorded {BRANCH} head {head[:9]} as already handled"); sys.exit(0)
+    if head == known:
+        sys.exit(0)
+    subject = git(f"log -1 --format=%s {head}").stdout.strip()
+    log(f"{BRANCH} moved {known[:9]} -> {head[:9]} ({subject[:80]})")
+    if CHECK_ONLY:
+        log("check-only: would build, run the AS1 Ampere gate and deploy only on pass"); sys.exit(0)
+    blocked = f"{STATE}/vllm-ampere-blocked"
+    if os.path.exists(blocked) and open(blocked).read().strip() == head:
+        log(f"AS1 Ampere gate already rejected {head[:9]}"); sys.exit(0)
+    # Guard-only commits change the host tooling rather than the serving venv.
+    commit_file = f"{prod_venv()}/LAB-COMMIT"
+    serving = open(commit_file).read().split()[0] if os.path.isfile(commit_file) else ""
+    if re.fullmatch(r"[0-9a-f]{40}", serving) and git(
+        f"diff --quiet {serving} {head} -- . "
+        "':(exclude)lab/sbin/lab-fork-vllm' ':(exclude)lab/sbin/ampere/*'"
+    ).returncode == 0:
+        open(f"{STATE}/vllm-deployed", "w").write(head)
+        log(f"Recorded guard-only change {head[:9]} without switching the venv")
+        sys.exit(0)
+    try:
+        venv, ver, base = build_venv(head)
+    except Exception as exc:
+        notify(f"vLLM deploy: venv for {head[:9]} failed", f"{subject}\n{exc}", "4", "hammer_and_wrench")
+        open(f"{STATE}/vllm-deployed", "w").write(head); sys.exit(1)
+    old = prod_venv()
+    if old == venv:
+        open(f"{STATE}/vllm-deployed", "w").write(head); sys.exit(0)
+    try:
+        qualification = ampere_gate(venv, head)
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        if "requires an idle AS1" in str(exc):
+            log(f"Ampere qualification deferred for {head[:9]}: AS1 is busy"); sys.exit(0)
+        log(f"Ampere qualification could not complete for {head[:9]}: {exc}")
+        sys.exit(1)
+    if not qualification["passed"]:
+        open(blocked, "w").write(head)
+        notify(f"vLLM deploy blocked on AS1 Ampere: {head[:9]}",
+               "\n".join(qualification["failures"]), "4", "warning")
+        sys.exit(1)
+    bak_sh, bak_ex = open(ENGINE_SH).read(), open(EXPECT).read()
+    shutil.copy2(ENGINE_SH, f"{ENGINE_SH}.bak-lab-fork-{STAMP}"); shutil.copy2(EXPECT, f"{EXPECT}.bak-lab-fork-{STAMP}")
+    set_guards(True)
+    try:
+        try:
+            switch_to(venv, ver)
+            ok = wait_engine()
+            ok, why = checks_pass() if ok else (False, "engine did not answer /v1/models within 15 min")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            ok, why = False, str(exc)
+        if not ok:
+            open(ENGINE_SH, "w").write(bak_sh); open(EXPECT, "w").write(bak_ex)
+            sh("systemctl daemon-reload; systemctl restart vllm-engine; systemctl start vllm-direct", timeout=600)
+            wait_engine()
+    finally:
+        set_guards(False)
+    open(f"{STATE}/vllm-deployed", "w").write(head)
+    if ok:
+        open(ROLLBACK, "w").write(f"# previous production venv, kept for rollback (lab-retention keeps referenced paths)\n"
+                                  f"PREVIOUS_VENV={old}\nDEPLOYED={venv}\nDEPLOYED_AT={STAMP}\n")
+        git(f"tag -f deployed/as1/{STAMP} {head} && git -C {F} push -q -f origin deployed/as1/{STAMP}", timeout=300)
+        notify(f"vLLM deployed: {head[:9]}", f"Merged into {BRANCH}: {subject}\nAS1 engine now runs {venv} (vllm {ver}); "
+               f"envcheck + postcheck passed. Previous venv {old} kept for rollback.", "3", "rocket")
+    else:
+        notify(f"vLLM deploy of {head[:9]} rolled back", f"{subject}\nProduction restored to {old}.\n{why}", "4", "rotating_light")
+    sys.exit(0 if ok else 1)
+
+# ---- weekly -------------------------------------------------------------------------------------------------------
+html = urllib.request.urlopen("https://wheels.vllm.ai/nightly/cu132/vllm/", timeout=60).read().decode()
+vers = sorted({urllib.parse.unquote(v) for v in re.findall(r"vllm-([0-9][^-\"<]*)-cp\d+-abi3-manylinux[^\"<]*x86_64\.whl", html)})
+newest = max(vers, key=lambda v: [int(x) if x.isdigit() else x for x in re.split(r"[.+a-z]+", v) if x]) if vers else ""
+m = re.search(r"\+g([0-9a-f]{7,})$", newest)
+if not m:
+    notify("vLLM weekly: could not read the nightly index", newest or "(empty)", "3", "warning"); sys.exit(1)
+up = git(f"rev-parse --verify {m.group(1)}^{{commit}}").stdout.strip()
+if not up:
+    log(f"nightly {newest} names a commit not on upstream main yet; skipped"); sys.exit(0)
+if git(f"merge-base --is-ancestor {up} origin/{BRANCH}").returncode == 0:
+    log(f"nightly {newest} already in {BRANCH}"); sys.exit(0)
+last = open(f"{STATE}/vllm-last-upstream").read().strip() if os.path.exists(f"{STATE}/vllm-last-upstream") else ""
+if up == last:
+    log(f"nightly {up[:9]} already tested"); sys.exit(0)
+prod_commit = (open(f"{prod_venv()}/LAB-COMMIT").read().split() or [""])[0] if os.path.exists(f"{prod_venv()}/LAB-COMMIT") else ""
+if not prod_commit or git(f"merge-base --is-ancestor {prod_commit} origin/{BRANCH}").returncode != 0:
+    notify("vLLM weekly: skipped, production is not on the lab branch", f"{prod_venv()} has no LAB-COMMIT contained in {BRANCH}. "
+           "Merge the pending PR first.", "3", "hourglass"); sys.exit(0)
+behind = git(f"rev-list --count origin/{BRANCH}..{up}").stdout.strip()
+free_gb = shutil.disk_usage("/").free // 2**30
+if free_gb < 40:
+    notify("vLLM weekly: skipped, CT100 low on space", f"{free_gb} GB free (< 40 GB).", "4", "warning"); sys.exit(1)
+if CHECK_ONLY:
+    log(f"check-only: nightly {newest}: {behind} upstream commits to merge, {free_gb} GB free"); sys.exit(0)
+
+br = f"auto/nightly-{up[:9]}"; wt = f"/root/vllm-fork-wt-{up[:9]}"
+r = sh(f"git -C {F} worktree remove --force {wt} 2>/dev/null; git -C {F} worktree add -q -B {br} {wt} origin/{BRANCH} && "
+       f"git -C {wt} merge --no-ff -q -m 'Merge upstream vLLM nightly {newest} into {BRANCH}' {up}", timeout=900)
+if r.returncode != 0:
+    conflicts = sh(f"git -C {wt} diff --name-only --diff-filter=U").stdout.split()
+    sh(f"git -C {wt} merge --abort")
+    notify(f"vLLM weekly: nightly {up[:9]} conflicts with {BRANCH}", f"{behind} upstream commits. Conflicts in:\n" +
+           "\n".join(conflicts[:20]) + "\nNothing pushed; resolve by hand.", "4", "warning")
+    open(f"{STATE}/vllm-last-upstream", "w").write(up); sys.exit(1)
+try:
+    cand, ver, _ = build_venv(br)
+except Exception as exc:
+    notify(f"vLLM weekly: {up[:9]} merged but the venv failed", str(exc)[-1500:], "4", "hammer_and_wrench")
+    open(f"{STATE}/vllm-last-upstream", "w").write(up); sys.exit(1)
+try:
+    qualification = ampere_gate(cand, up)
+except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    log(f"Nightly Ampere qualification did not complete: {exc}"); sys.exit(1)
+if not qualification["passed"]:
+    notify(f"vLLM nightly {up[:9]} blocked on AS1 Ampere",
+           "\n".join(qualification["failures"]), "4", "warning")
+    open(f"{STATE}/vllm-last-upstream", "w").write(up); sys.exit(1)
+summ = [f"{metric}: {ratio:.3f} candidate/control"
+        for metric, ratio in qualification["ratios"].items()]
+push = sh(f"git -C {wt} push -q -f origin {br}", timeout=900)
+report = (f"Automated weekly merge of upstream vLLM nightly `{newest}` ({behind} new commits) into `{BRANCH}`.\n\n"
+          f"Candidate venv `{cand}` vs production `{prod_venv()}` on Ai-Server-1 (venv_ab.py, ABBA, production sampling):\n\n"
+          + "\n".join(f"- {s}" for s in summ) +
+          "\n\nMerging triggers the AS1 Ampere gate against the running release. Only a passing gate allows "
+          "the venv switch, followed by envcheck, postcheck and automatic rollback on failure.")
+url = (f"https://github.com/{REPO}/compare/{BRANCH}...{br}?quick_pull=1&title=" +
+       urllib.parse.quote(f"Merge upstream vLLM nightly {up[:9]} into {BRANCH}") + "&body=" + urllib.parse.quote(report[:6000]))
+open(f"/var/log/lab-fork/vllm-report-{time.strftime('%Y%m%d')}.md", "w").write(report + f"\n\nPR link: {url}\n")
+if push.returncode != 0:
+    notify("vLLM weekly: tested, but the push failed", f"Deploy key missing or read-only?\n{push.stderr[-400:]}\n\n" + report, "4", "warning")
+else:
+    notify(f"vLLM weekly: nightly {up[:9]} ready to review", report[:2500] + f"\n\nOpen the PR: {url}",
+           "3", "bar_chart")
+open(f"{STATE}/vllm-last-upstream", "w").write(up)
