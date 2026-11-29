@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Humming GEMM for mixed-precision integer linear layers."""
 
+import json
+import os
+
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kInt8DynamicTokenSym,
@@ -14,11 +18,45 @@ from vllm.utils.import_utils import has_humming
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
+logger = init_logger(__name__)
+
 # Per-token activation quantization requested through `act_type`.
 _ACT_QUANT_KEYS = {
     torch.int8: kInt8DynamicTokenSym,
     torch.float8_e4m3fn: kFp8DynamicTokenSym,
 }
+
+
+
+def _sm86_w5a8_decode_tuning(layer_config, compute_config, device):
+    # This transfers only the cache hint proven on the two AS1 MLP matrices.
+    shape = (layer_config.shape_n, layer_config.shape_k)
+    if (
+        shape not in {(5120, 8704), (17408, 5120)}
+        or layer_config.a_dtype.num_bits != 8
+        or not layer_config.a_dtype.is_integer_type
+        or layer_config.b_dtype.num_bits != 5
+        or not layer_config.b_dtype.is_integer_type
+        or layer_config.input_scale_group_size != 128
+        or layer_config.weight_scale_group_size != 128
+        or not current_platform.is_device_capability((8, 6))
+        or os.environ.get("LAB_SM86_W5A8_STREAM_WEIGHTS", "1") == "0"
+    ):
+        return None
+
+    from vllm.utils.humming import get_heuristics_config
+
+    configs = get_heuristics_config(
+        layer_config, **json.loads(compute_config), device=device
+    )
+    tuned = []
+    for low, high, config in configs:
+        if low < 8:
+            tuned.append([low, min(high, 8), {**config, "evict_weights_first": True}])
+        if high > 8:
+            tuned.append([max(low, 8), high, config])
+    logger.info_once("Alex_C.T SM86 W5A8 streamed weights enabled for %dx%d", *shape)
+    return json.dumps(tuned)
 
 
 class HummingLinearKernel(MPLinearKernel):
@@ -75,6 +113,9 @@ class HummingLinearKernel(MPLinearKernel):
             allow_input_schema_fallback=input_quant_config is None,
         )
         self.compute_config = get_humming_linear_compute_config()
+        self.tuning_config = _sm86_w5a8_decode_tuning(
+            self.layer_config, self.compute_config, layer.weight.device
+        )
         self.locks = create_humming_locks(layer.weight.device)
 
     def apply_weights(
@@ -93,5 +134,6 @@ class HummingLinearKernel(MPLinearKernel):
             skip_bias_add=bias is None,
             layer_config=self.layer_config,
             compute_config=self.compute_config,
+            tuning_config=self.tuning_config,
             locks=self.locks,
         )
