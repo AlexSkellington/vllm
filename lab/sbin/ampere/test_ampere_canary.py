@@ -7,7 +7,7 @@ class AmpereCanaryTest(unittest.TestCase):
     def setUp(self):
         self.legs = {
             name: {**dict.fromkeys(canary.LIMITS, 100.0),
-                   'capacity': 532_977, 'greedy': {'reference': 'ref', 'records': 'records'}}
+                   'capacity': 532_977, 'greedy': {key: [key] for key in canary.GREEDY_CASES}}
             for name in ('A1', 'A2', 'B1', 'B2')
         }
 
@@ -22,8 +22,16 @@ class AmpereCanaryTest(unittest.TestCase):
         self.assertIn('cold_200k_s', result['failures'][0])
 
     def test_changed_output_blocks(self):
-        self.legs['B2']['greedy']['records'] = 'different'
+        self.legs['B2']['greedy']['records'] = ['different']
         self.assertFalse(canary.evaluate(self.legs)['passed'])
+
+    def test_short_prefill_speedup_cannot_override_greedy_output_changes(self):
+        for name in ('B1', 'B2'):
+            self.legs[name]['warm_16k_ttft_s'] = 83.6
+            self.legs[name]['greedy']['cold_560'] = ['different']
+        result = canary.evaluate(self.legs)
+        self.assertFalse(result['passed'])
+        self.assertIn('cold_560', result['failures'][0])
 
     def test_invalid_or_missing_samples_cannot_pass(self):
         self.legs['B1']['acceptance'] = float('nan')

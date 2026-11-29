@@ -21,12 +21,16 @@ MIN_KV_TOKENS = 524_288
 ROUTES = ('lab INT8 IPC all-reduce active for prefill', 'decode_backend=flashinfer-native',
           'kv_cache_dtype=torch.float8_e4m3fn', 'arch=sm86',
           'Using HummingLinearKernel W5A8 for packed integer linear layers')
+SHORT_LENGTHS = (560, 2_000)
+GREEDY_CASES = ('reference', 'records', 'warm_16k',
+                *(f'cold_{length}' for length in SHORT_LENGTHS))
 LIMITS = {
     'single_tok_s': (0.94, True), 'pair_aggregate_tok_s': (0.92, True),
     'acceptance': (0.90, True), 'short_prefill_s': (1.12, False),
     'cold_64k_s': (1.06, False),
     'cold_200k_s': (1.06, False), 'warm_200k_ttft_s': (1.20, False),
     'warm_200k_single_tps': (0.94, True), 'warm_200k_pair_tps': (0.92, True),
+    'warm_16k_ttft_s': (1.12, False),
 }
 
 
@@ -97,15 +101,24 @@ def long_context(engine, model, fixtures):
         return stream(engine, model, fixtures[name][:length], salt, tokens, temperature)
 
     salts = {name: uuid.uuid4().hex for name in fixtures}
-    short = [request('reference', length, uuid.uuid4().hex)
-             for length in (560, 2_000) for _ in range(3)]
+    short = {length: [request('reference', length, uuid.uuid4().hex, 32)
+                      for _ in range(3)] for length in SHORT_LENGTHS}
+    greedy = {f'cold_{length}': sorted({row[5] for row in rows})
+              for length, rows in short.items()}
+    short_rows = [row for rows in short.values() for row in rows]
+    prefix_salt = uuid.uuid4().hex
+    request('reference', 16_384, prefix_salt)
+    warm_short = request('reference', 16_400, prefix_salt, 32)
+    if warm_short[4] < 16_000:
+        raise RuntimeError('Invalid warm 16K canary cache usage')
+    greedy['warm_16k'] = [warm_short[5]]
     cold64 = request('records', 65_536, uuid.uuid4().hex)
     cold200 = request('reference', 200_000, salts['reference'])
     cold_records = request('records', 200_000, salts['records'])
-    if any(row[4] for row in (*short, cold64, cold200, cold_records)):
+    if any(row[4] for row in (*short_rows, cold64, cold200, cold_records)):
         raise RuntimeError('Cold canary hit a cached prefix')
 
-    singles, pairs, warm_first, greedy = [], [], [], {}
+    singles, pairs, warm_first = [], [], []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         for name in fixtures:
             for temperature in (0.0, 0.6):
@@ -115,7 +128,7 @@ def long_context(engine, model, fixtures):
                 warm_first.append(row[0])
                 singles.append(row[3] / (row[2] - row[1]))
                 if temperature == 0:
-                    greedy[name] = row[5]
+                    greedy[name] = [row[5]]
         for greedy_name in fixtures:
             barrier = threading.Barrier(2, timeout=10)
 
@@ -129,7 +142,8 @@ def long_context(engine, model, fixtures):
                 raise RuntimeError('Invalid warm two-session canary')
             pairs.append(sum(row[3] for row in rows) /
                          (max(row[2] for row in rows) - min(row[1] for row in rows)))
-    return {'short_prefill_s': statistics.median(row[0] for row in short),
+    return {'short_prefill_s': statistics.median(row[0] for row in short_rows),
+            'warm_16k_ttft_s': warm_short[0],
             'cold_64k_s': cold64[0],
             'cold_200k_s': statistics.mean((cold200[0], cold_records[0])),
             'warm_200k_ttft_s': statistics.median(warm_first),
@@ -153,8 +167,9 @@ def evaluate(legs):
     for row in control + candidate:
         if row['capacity'] < MIN_KV_TOKENS:
             failures.append(f"KV capacity {row['capacity']} below {MIN_KV_TOKENS}")
-    for name in ('reference', 'records'):
-        baseline = {row['greedy'][name] for row in control}
-        if not all(row['greedy'][name] in baseline for row in candidate):
-            failures.append(f'{name}: warm greedy output changed')
+    for name in GREEDY_CASES:
+        baseline = {output for row in control for output in row['greedy'][name]}
+        if not all(row['greedy'][name] and set(row['greedy'][name]) <= baseline
+                   for row in candidate):
+            failures.append(f'{name}: greedy output changed or missing')
     return {'passed': not failures, 'failures': failures, 'ratios': ratios}
