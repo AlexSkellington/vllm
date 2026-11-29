@@ -71,7 +71,10 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
 )
-from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
+from vllm.third_party.flash_linear_attention.ops.chunk import (
+    indexed_chunk_gated_delta_rule,
+    l2norm_fwd,
+)
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
@@ -734,6 +737,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._checkpoint_exporter = MambaPrefillCheckpointExporter(
                 state_len=self.conv_kernel_size - 1
             )
+        self.lab_indexed_gdn_prefill = (
+            os.environ.get("LAB_SM86_GDN_INDEXED_PREFILL", "1") == "1"
+            and self.gdn_prefill_backend == "triton"
+            and current_platform.is_device_capability((8, 6))
+        )
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
@@ -1922,6 +1930,40 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         conv_input=conv_input_non_spec,
                         output=prefill_out,
                     )
+                )
+                prefill_in_place = prefill_out is not None
+            elif (
+                self.lab_indexed_gdn_prefill
+                and attn_metadata.checkpoint is None
+                and attn_metadata.num_prefill_tokens <= 64
+                and ssm_state.stride()[1:] == (
+                    ssm_state.size(-2) * ssm_state.size(-1),
+                    ssm_state.size(-1),
+                    1,
+                )
+            ):
+                prefill_out = None
+                if (
+                    spec_sequence_masks is None
+                    and core_attn_out.dtype == query_non_spec.dtype
+                    and core_attn_out.is_contiguous()
+                ):
+                    prefill_out = core_attn_out[
+                        num_decode_tokens:num_actual_tokens
+                    ].view(-1)
+                core_attn_out_non_spec, last_recurrent_state = indexed_chunk_gated_delta_rule(
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    initial_state=ssm_state,
+                    initial_state_indices=prefill_state_indices,
+                    initial_state_mask=prefill_has_initial_state,
+                    cu_seqlens=attn_metadata.prefill_query_start_loc,
+                    chunk_indices=attn_metadata.chunk_indices,
+                    chunk_offsets=attn_metadata.chunk_offsets,
+                    core_attn_out=prefill_out,
                 )
                 prefill_in_place = prefill_out is not None
             else:
