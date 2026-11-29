@@ -47,38 +47,50 @@ def spec_counters():
     return get("vllm:spec_decode_num_draft_tokens_total"), get("vllm:spec_decode_num_accepted_tokens_total")
 
 
+def render_engine_script(n, script):
+    launcher = re.compile(r"(?m)^\s*exec\s+" + re.escape(PROD + "/bin/vllm") + r"(?=\s|$)")
+    if len(launcher.findall(script)) != 1:
+        raise RuntimeError("Expected exactly one production vLLM entry point")
+    if n == "B":
+        script = script.replace(PROD + "/", CAND.rstrip("/") + "/")
+    if AMPERE:
+        script, ports = re.subn(r"--port 8000\b", "--port 18080", script)
+        script, tiers = re.subn(r'"root_dir":"[^"\n]+"',
+                                f'"root_dir":"{ROOT / "kv-tier"}"', script)
+        if ports != 1 or tiers != 1:
+            raise RuntimeError("Could not isolate the Ampere canary server and KV tier")
+        if n == "B":
+            script = script.replace("\n", f"\nexport FLASHINFER_WORKSPACE_BASE={ROOT / 'flashinfer'}\n", 1)
+    elif n == "B":
+        replacement = sys.argv[4] if len(sys.argv) > 4 else os.environ.get("VAB_REPLACE", "")
+        if replacement == "noextkv":
+            replacement = "--disable-uvicorn-access-log|||--disable-uvicorn-access-log --no-enable-extensible-kv-cache"
+        if replacement:
+            old, new = replacement.split("|||")
+            if script.count(old) != 1:
+                raise RuntimeError(f"Expected exactly one candidate replacement for {old!r}")
+            script = script.replace(old, new)
+    return script
+
+
 def engine(n):
+    rendered = None
+    if AMPERE or n == "B":
+        script = Path("/opt/vllm/vllm-engine.sh").read_text()
+        rendered = render_engine_script(n, script)
     sh("systemctl", "stop", "vllm-direct", "vllm-engine")
     os.makedirs(os.path.dirname(DROP), exist_ok=True)
-    if n == "A" and not AMPERE:
-        if os.path.exists(DROP):
-            os.remove(DROP)
+    if rendered is None:
+        Path(DROP).unlink(missing_ok=True)
     else:
-        s = Path("/opt/vllm/vllm-engine.sh").read_text()
-        assert s.count(PROD + "/") >= 3
-        p = ROOT / "engine-cand.sh"
-        if n == "B":
-            s = s.replace(PROD + "/", CAND.rstrip("/") + "/")
         if AMPERE:
-            s, ports = re.subn(r"--port 8000\b", "--port 18080", s)
-            s, tiers = re.subn(r'"root_dir":"[^"\n]+"',
-                              f'"root_dir":"{ROOT / "kv-tier"}"', s)
-            if ports != 1 or tiers != 1:
-                raise RuntimeError("Could not isolate the Ampere canary server and KV tier")
             tier = ROOT / "kv-tier"
             if tier.is_dir():
                 shutil.rmtree(tier)
             tier.mkdir()
-            if n == "B":
-                s = s.replace("\n", f"\nexport FLASHINFER_WORKSPACE_BASE={ROOT / 'flashinfer'}\n", 1)
-        rep = "" if AMPERE else (sys.argv[4] if len(sys.argv) > 4 else os.environ.get("VAB_REPLACE", ""))
-        # shell-safe presets for argv[4] (guard_window joins argv unquoted)
-        rep = {"noextkv": "--disable-uvicorn-access-log|||--disable-uvicorn-access-log --no-enable-extensible-kv-cache"}.get(rep, rep)
-        if rep:
-            o, n = rep.split("|||")
-            assert s.count(o) == 1, o
-            s = s.replace(o, n)
-        p.write_text(s); os.chmod(p, 0o755)
+        p = ROOT / "engine-cand.sh"
+        p.write_text(rendered)
+        p.chmod(0o755)
         Path(DROP).write_text(chr(10).join(["[Service]", "ExecStart=", "ExecStart=%s" % p, "ExecStartPost=", ""]))
     since = time.strftime("%Y-%m-%d %H:%M:%S")
     sh("systemctl", "daemon-reload"); sh("systemctl", "start", "vllm-engine")
@@ -190,6 +202,9 @@ if AMPERE:
                         metrics, re.MULTILINE)
     if len(active) < 2 or any(float(value) != 0 for value in active):
         raise RuntimeError("Ampere qualification requires an idle AS1")
+    launcher = Path("/opt/vllm/vllm-engine.sh").read_text()
+    for arm in ("A", "B"):
+        render_engine_script(arm, launcher)
     recovery_unit = f"vllm-ab-restore-{TAG}"
     sh("systemd-run", f"--unit={recovery_unit}", "--on-active=65m",
        sys.executable, str(Path(__file__).resolve()), CAND, TAG, "--restore-ampere")
