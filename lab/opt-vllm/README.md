@@ -231,3 +231,16 @@ With a shorter budget, a recent reader waits for ZeroMQ notifications and
 caps each active wait at 2 ms before rechecking the shared-memory ring.
 Idle readers keep the existing recheck interval. The default is 1,000,000 µs, and the
 separate native spin extension keeps its own settings.
+
+### AS1 FlashInfer FP8 page addressing
+
+The optional SM86 paged-prefill module uses bounded 32-bit offsets for AS1's
+packed 16-token E4M3 pages. It selects the existing causal FA2 arithmetic for
+single-request prefill with BF16 queries and 256-wide heads. The host validates
+the K/V shape and strides before entering the specialization.
+
+Run `tools/as1/build_sm86_fa2_page16.py --stock-build <pinned-FA2-build-dir>
+--output <candidate-venv>/share/vllm-lab/sm86-fp8-page16.so` with the audited
+FlashInfer 0.7.2.post1 SM86 JIT build. The release selects the stock FlashInfer
+path if the module is absent, the version or GPU differs, or the layout is
+outside the tested envelope.

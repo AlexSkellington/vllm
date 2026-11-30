@@ -1,0 +1,99 @@
+--- stock/prefill.cuh
++++ page16/prefill.cuh
+@@ -601,11 +601,11 @@
+   }
+ }
+ 
+-template <bool produce_v, typename KTraits, typename SmemStorage>
++template <bool produce_v, typename KTraits, typename SmemStorage, typename PagedOffset>
+ __device__ __forceinline__ void page_produce_kv(SmemStorage* smem_storage, uint32_t* smem_offset,
+                                                 typename KTraits::DTypeKV* kv_ptr,
+                                                 const uint32_t kv_idx_base,
+-                                                const size_t* thr_local_kv_offset,
++                                                const PagedOffset* thr_local_kv_offset,
+                                                 const uint32_t kv_len, const uint32_t warp_idx,
+                                                 const uint32_t lane_idx) {
+   // NOTE: for fp8, this function doesn't work for head_dim = 64 at the moment
+@@ -3935,12 +3935,40 @@
+       // Separate K/V page offsets: the K and V pools may carry different strides
+       // (e.g. NVFP4 VO-split caches where head_dim_qk != head_dim_vo). The K/V-shared
+       // smem path computes offsets on the fly, so the arrays collapse to [1] stubs there.
+-      [[maybe_unused]] size_t
++      // The trial caller checks the maximum relative element offset before dispatch.
++      constexpr bool narrow_paged_offset =
++          SAME_KV_STRIDES && std::is_same_v<DTypeKV, __nv_fp8_e4m3> &&
++          std::is_same_v<DTypeQ, nv_bfloat16> && KTraits::HEAD_DIM_QK == 256 &&
++          KTraits::HEAD_DIM_VO == 256 && KTraits::CTA_TILE_Q == 64;
++      using PagedOffset = std::conditional_t<narrow_paged_offset, uint32_t, size_t>;
++      [[maybe_unused]] PagedOffset
+           thr_local_kv_offset_k[KTraits::USE_KV_SHARED_SMEM ? 1 : NUM_PAGED_KV_OFFSETS];
+-      [[maybe_unused]] size_t thr_local_kv_offset_v[KTraits::USE_KV_SHARED_SMEM || SAME_KV_STRIDES
++      [[maybe_unused]] PagedOffset thr_local_kv_offset_v[KTraits::USE_KV_SHARED_SMEM || SAME_KV_STRIDES
+                                                         ? 1
+                                                         : NUM_PAGED_KV_OFFSETS];
+ 
++      const auto split_page_offset = [&](uint32_t token, uint32_t& page,
++                                              uint32_t& row) {
++        if constexpr (narrow_paged_offset) {
++          page = token >> 4;
++          row = token & 15;
++        } else {
++          paged_kv.page_size.divmod(token, page, row);
++        }
++      };
++      const auto compute_k_offset = [&](uint32_t page, uint32_t entry,
++                                          uint32_t feature,
++                                          typename KTraits::IdType last_indptr) -> PagedOffset {
++        if constexpr (narrow_paged_offset) {
++          if (page < uint32_t(last_indptr)) {
++            return uint32_t(__ldg(paged_kv.indices + page)) * paged_kv.stride_page +
++                   (kv_head_idx << 13) + (entry << 9) + feature;
++          }
++          return 0;
++        }
++        return paged_kv.protective_get_k_offset(page, kv_head_idx, entry, feature,
++                                               last_indptr);
++      };
+       uint32_t k_smem_offset_r = k_smem.template get_permuted_offset<UPCAST_STRIDE_K>(
+                    get_warp_idx_kv<KTraits>(tid.z) * NUM_MMA_KV * 16 + 8 * (lane_idx / 16) +
+                        lane_idx % 8,
+@@ -3988,7 +4016,7 @@
+         for (uint32_t i = 0;
+              i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q; ++i) {
+           uint32_t page_iter, entry_idx;
+-          paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
++          split_page_offset(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
+                                         lane_idx / KV_THR_LAYOUT_COL +
+                                         KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
+                                     page_iter, entry_idx);
+@@ -3996,8 +4024,8 @@
+           constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
+           const uint32_t feat_idx =
+               (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
+-          thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
+-              page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
++          thr_local_kv_offset_k[i] =
++              compute_k_offset(page_iter, entry_idx, feat_idx, last_indptr);
+           if constexpr (!SAME_KV_STRIDES) {
+             thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                 page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
+@@ -4102,7 +4130,7 @@
+                i < NUM_MMA_KV * (SWIZZLE_MODE_KV == SwizzleMode::k128B ? 4 : 2) / NUM_WARPS_Q;
+                ++i) {
+             uint32_t page_iter, entry_idx;
+-            paged_kv.page_size.divmod(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
++            split_page_offset(packed_page_iter_base + warp_idx * KV_THR_LAYOUT_ROW +
+                                           lane_idx / KV_THR_LAYOUT_COL +
+                                           KV_THR_LAYOUT_ROW * NUM_WARPS_Q * NUM_WARPS_KV * i,
+                                       page_iter, entry_idx);
+@@ -4110,8 +4138,8 @@
+             constexpr uint32_t fp4_pack_factor = is_fp4_type_v<DTypeKV> ? 2 : 1;
+             const uint32_t feat_idx =
+                 (lane_idx % KV_THR_LAYOUT_COL) * upcast_size<DTypeKV>() / fp4_pack_factor;
+-            thr_local_kv_offset_k[i] = paged_kv.protective_get_k_offset(
+-                page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
++            thr_local_kv_offset_k[i] =
++                compute_k_offset(page_iter, entry_idx, feat_idx, last_indptr);
+             if constexpr (!SAME_KV_STRIDES) {
+               thr_local_kv_offset_v[i] = paged_kv.protective_get_v_offset(
+                   page_iter, kv_head_idx, entry_idx, feat_idx, last_indptr);
