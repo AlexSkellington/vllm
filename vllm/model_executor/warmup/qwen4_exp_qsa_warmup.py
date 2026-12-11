@@ -6,7 +6,6 @@ import sys
 from typing import TYPE_CHECKING
 
 import torch
-
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -123,6 +122,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         num_query_heads=owner.num_heads,
         block_topk=indexer.block_topk,
         compress_ratio=indexer.compress_ratio,
+        iq4_nl_head_dim=owner.head_dim if owner.impl.is_iq4_nl else None,
     )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",

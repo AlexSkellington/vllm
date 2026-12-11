@@ -13,7 +13,6 @@ from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
-
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -73,6 +72,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    QSA_IQ4_NL = 16  # GGML IQ4_NL groups of 32 for Qwen4 sparse K/V
 
     @property
     def is_per_token_head(self) -> bool:
@@ -122,6 +122,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return handler.quant_mode()
     if kv_cache_dtype == "int4_per_token_head":
         return KVQuantMode.INT4_PER_TOKEN_HEAD
+    if kv_cache_dtype == "qsa_iq4_nl":
+        return KVQuantMode.QSA_IQ4_NL
     if kv_cache_dtype == "int8_per_token_head":
         return KVQuantMode.INT8_PER_TOKEN_HEAD
     if kv_cache_dtype == "fp8_per_token_head":
@@ -169,6 +171,13 @@ class KVCacheSpecKind(StrEnum):
 class SparseCacheRole(StrEnum):
     SPARSE = "sparse"
     INDEXER = "indexer"
+
+
+def iq4_nl_row_bytes(head_size: int) -> int:
+    """Size of one IQ4_NL head in GGML block order."""
+    if head_size <= 0 or head_size % 32:
+        raise ValueError("IQ4_NL requires a head size divisible by 32")
+    return head_size // 32 * 18
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,6 +655,8 @@ class AttentionSpec(KVCacheSpec):
         """Bytes per (head slot, stored state) cell of the page."""
         if self.state_content_bytes is not None:
             return self.state_content_bytes
+        if self.kv_quant_mode == KVQuantMode.QSA_IQ4_NL:
+            return iq4_nl_row_bytes(self.head_size) + iq4_nl_row_bytes(self.head_size_v)
         return (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
 
 

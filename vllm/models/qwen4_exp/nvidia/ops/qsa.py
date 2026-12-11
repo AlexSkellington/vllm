@@ -5,7 +5,6 @@
 from functools import lru_cache
 
 import torch
-
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
@@ -15,8 +14,10 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selection_count,
     qsa_selection_width,
 )
+from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import load_iq4_nl
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.kv_cache_interface import iq4_nl_row_bytes
 
 
 @lru_cache(maxsize=1)
@@ -128,6 +129,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IQ4_NL: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -208,34 +210,35 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
         # physical_page * block stride can overflow int32 for large caches.
         safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_page[None, :] * stride_k_block
-            + page_offset[None, :] * stride_k_token
-            + kv_head * stride_k_head
-            + dim_offsets[:, None],
-            mask=valid[None, :],
-            other=0.0,
+        key_rows = (
+            k_cache_ptr + safe_page * stride_k_block + page_offset * stride_k_token
         )
-        # FP8 Q and K go to tl.dot as is: sm_89/sm_120 run an FP8 mma.sync;
-        # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
-        # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
-        # Below sm_89, dequant K to fp16 to match the upcast Q.
-        if keys.dtype != query.dtype:
-            keys = _maybe_dequant(keys)
-        values = tl.load(
-            v_cache_ptr
-            + safe_page[:, None] * stride_v_block
-            + page_offset[:, None] * stride_v_token
-            + kv_head * stride_v_head
-            + dim_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
+        value_rows = (
+            v_cache_ptr + safe_page * stride_v_block + page_offset * stride_v_token
         )
-        # Dequant V to fp16 (not bf16) for the PV dot: P <= 1 (online
-        # softmax) so fp16 has the range, its wider mantissa is more
-        # accurate, and the fp8->fp16 upcast with an fp16 PV dot is faster.
-        values = _maybe_dequant(values)
+        key_rows += kv_head * stride_k_head
+        value_rows += kv_head * stride_v_head
+        if IQ4_NL:
+            keys = load_iq4_nl(
+                key_rows[None, :], dim_offsets[:, None], valid[None, :]
+            ).to(tl.bfloat16)
+            values = load_iq4_nl(
+                value_rows[:, None], dim_offsets[None, :], valid[:, None]
+            ).to(tl.bfloat16)
+        else:
+            keys = tl.load(
+                key_rows[None, :] + dim_offsets[:, None], mask=valid[None, :], other=0.0
+            )
+            # Below sm_89, dequant K to fp16 to match the upcast Q.
+            if keys.dtype != query.dtype:
+                keys = _maybe_dequant(keys)
+            values = tl.load(
+                value_rows[:, None] + dim_offsets[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            # FP16 matches the range needed by online-softmax probabilities.
+            values = _maybe_dequant(values)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
@@ -726,8 +729,9 @@ def qsa_sparse_paged_attention(
     positions: torch.Tensor | None = None,
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
+    iq4_nl: bool = False,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+    """Run sparse GQA directly over paged BF16, FP8-e4m3 or IQ4_NL K/V caches.
 
     An fp8 cache is a native e4m3 view on sm_89+ and the raw uint8 storage
     below sm_89 (no Triton fp8e4nv pointer type there); the kernel dequantizes
@@ -767,12 +771,15 @@ def qsa_sparse_paged_attention(
         assert q.device == positions.device and positions.stride(0) == 1
     elif valid_counts.shape != (q.shape[0],) or valid_counts.dtype != torch.int32:
         raise ValueError("QSA valid counts must be one int32 count per query")
-    if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
-        raise ValueError("QSA sparse attention requires valid grouped-query heads")
     head_dim = q.shape[2]
+    expected_row = iq4_nl_row_bytes(head_dim) if iq4_nl else head_dim
+    if expected_row != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+        raise ValueError("QSA sparse attention requires valid grouped-query heads")
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     assert k_cache.dtype == v_cache.dtype
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    if iq4_nl and k_cache.dtype != torch.uint8:
+        raise ValueError("QSA IQ4_NL requires a packed uint8 cache")
+    is_fp8 = not iq4_nl and k_cache.dtype != torch.bfloat16
     if is_fp8:
         assert k_scale is not None and v_scale is not None
         # Host pre-multiply: fold the K dequant scale into the attention scale
@@ -814,8 +821,10 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
-        q.shape[0] * k_cache.shape[2], k_cache.dtype
+    if (
+        is_fp8
+        and valid_counts is None
+        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
     ):
         assert positions is not None
         return qsa_fp8.qsa_sparse_paged_decode(
@@ -847,6 +856,7 @@ def qsa_sparse_paged_attention(
         positions=positions,
         compress_ratio=compress_ratio,
         valid_counts=valid_counts,
+        iq4_nl=iq4_nl,
     )
 
 
@@ -866,9 +876,10 @@ def _qsa_sparse_paged_splitk(
     positions: torch.Tensor | None,
     compress_ratio: int,
     valid_counts: torch.Tensor | None,
+    iq4_nl: bool = False,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
-    is_fp8 = k_cache.dtype != torch.bfloat16
+    is_fp8 = not iq4_nl and k_cache.dtype != torch.bfloat16
     group_size = q.shape[1] // k_cache.shape[2]
     block_m = triton.next_power_of_2(group_size)
     physical_indices = valid_counts is not None
@@ -951,6 +962,7 @@ def _qsa_sparse_paged_splitk(
         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
         if physical_indices
         else 0,
+        IQ4_NL=iq4_nl,
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
@@ -987,14 +999,17 @@ def warmup_qsa_sparse_paged_attention(
     block_topk: int,
     compress_ratio: int,
     physical_indices: bool = False,
+    iq4_nl_head_dim: int | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
-    head_dim = kv_cache.shape[-1] // 2
-    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    packed_head = kv_cache.shape[-1] // 2
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(packed_head, dim=-1)
+    is_iq4_nl = iq4_nl_head_dim is not None
+    head_dim = iq4_nl_head_dim if iq4_nl_head_dim is not None else packed_head
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
-    is_fp8 = kv_cache.dtype == torch.uint8
+    is_fp8 = not is_iq4_nl and kv_cache.dtype == torch.uint8
     fp8_dtype = (
         torch.float8_e4m3fn
         if current_platform.has_device_capability(89)
@@ -1002,7 +1017,11 @@ def warmup_qsa_sparse_paged_attention(
     )
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
-    if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
+    if (
+        is_fp8
+        and not physical_indices
+        and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype)
+    ):
         return qsa_fp8.warmup_qsa_fp8_decode(
             kv_cache,
             block_table,
@@ -1128,6 +1147,7 @@ def warmup_qsa_sparse_paged_attention(
             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
             if physical_indices
             else 0,
+            IQ4_NL=is_iq4_nl,
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,

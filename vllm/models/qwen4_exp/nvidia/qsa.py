@@ -9,10 +9,9 @@ from dataclasses import dataclass, replace
 from typing import ClassVar, cast
 
 import torch
+import vllm.envs as envs
 from torch import nn
 from transformers import Qwen4ExpTextConfig
-
-import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -60,8 +59,10 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVQuantMode,
     SparseCacheRole,
     get_kv_quant_mode,
+    iq4_nl_row_bytes,
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -75,6 +76,7 @@ from .ops.qsa_flashinfer import (
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
+from .ops.qsa_iq4_nl import qsa_store_iq4_nl_cache
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -212,13 +214,17 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             vllm_config.parallel_config
         )
         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
-            kv_cache_spec.dtype,
-            self.block_size,
-            block_topk,
-            kv_cache_spec.head_size,
-            num_heads,
-            kv_cache_spec.num_kv_heads,
+        self.use_flashinfer = (
+            not self.is_nvfp4
+            and kv_cache_spec.kv_quant_mode != KVQuantMode.QSA_IQ4_NL
+            and is_flashinfer_qsa_supported(
+                kv_cache_spec.dtype,
+                self.block_size,
+                block_topk,
+                kv_cache_spec.head_size,
+                num_heads,
+                kv_cache_spec.num_kv_heads,
+            )
         )
         if not self.use_flashinfer and not self.is_nvfp4:
             return
@@ -379,6 +385,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "nvfp4",
+        "qsa_iq4_nl",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -435,9 +442,16 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4",
+            "qsa_iq4_nl",
+        ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA supports BF16, FP8-e4m3, NVFP4 and qsa_iq4_nl main KV"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -445,18 +459,23 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.is_iq4_nl = kv_cache_dtype == "qsa_iq4_nl"
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
             if cap is None or cap < (8, 9) or cap.major > 12:
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
-        self.cache_head_size = (
-            nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
-        )
+        self.cache_head_size = head_size
+        if self.is_nvfp4:
+            self.cache_head_size = nvfp4_kv_cache_full_dim(head_size)
+        elif self.is_iq4_nl:
+            if current_platform.get_device_capability() != (8, 6):
+                raise NotImplementedError("qsa_iq4_nl requires NVIDIA SM86")
+            self.cache_head_size = iq4_nl_row_bytes(head_size)
         self.index_group = index_group
-        if self.is_nvfp4 and index_group is not None:
-            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
+        if (self.is_nvfp4 or self.is_iq4_nl) and index_group is not None:
+            raise NotImplementedError(f"QSA {kv_cache_dtype} does not support HiSparse")
 
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
@@ -478,6 +497,10 @@ class Qwen4ExpQSAImpl(
         if self.is_nvfp4:
             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
+            return
+        if self.is_iq4_nl:
+            qsa_store_iq4_nl_cache(key_cache, slot_mapping, key)
+            qsa_store_iq4_nl_cache(value_cache, slot_mapping, value)
             return
         ops.reshape_and_cache_flash(
             key,
@@ -677,7 +700,9 @@ class Qwen4ExpQSAImpl(
     ) -> None:
         if query.shape[0] == 0:
             return
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            self.cache_head_size, dim=-1
+        )
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
@@ -716,6 +741,7 @@ class Qwen4ExpQSAImpl(
             positions=positions,
             compress_ratio=layer.indexer.compress_ratio if valid_counts is None else 0,
             valid_counts=valid_counts,
+            iq4_nl=self.is_iq4_nl,
         )
 
 
@@ -761,10 +787,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "nvfp4",
+            "qsa_iq4_nl",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA supports BF16, FP8-e4m3, NVFP4 and qsa_iq4_nl main KV"
             )
+        if (
+            cache_config.cache_dtype == "qsa_iq4_nl"
+            and cache_config.kv_cache_dtype_skip_layers
+        ):
+            raise NotImplementedError("qsa_iq4_nl requires a uniform main KV format")
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
         parallel_config = vllm_config.parallel_config
@@ -857,13 +889,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
+        # uint8 holds e4m3 codes, NVFP4 rows, or IQ4_NL blocks.
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4", "qsa_iq4_nl")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "Qwen4Exp QSA requires supported BF16 or packed uint8 cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -908,6 +940,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.flashinfer_qsa_supported = (
             index_group is None
             and not self.impl.is_nvfp4
+            and not self.impl.is_iq4_nl
             and is_flashinfer_qsa_supported(
                 self.kv_cache_torch_dtype,
                 self.indexer.compress_ratio,
@@ -924,6 +957,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
+            and not self.impl.is_iq4_nl
             and (
                 self.kv_cache_torch_dtype != torch.uint8
                 or current_platform.has_device_capability(89)

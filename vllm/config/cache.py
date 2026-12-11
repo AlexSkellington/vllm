@@ -8,7 +8,6 @@ from typing import Any, ClassVar, Literal, Protocol, get_args, runtime_checkable
 
 import torch
 from pydantic import Field, field_validator, model_validator
-
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import (
@@ -60,6 +59,7 @@ CacheDType = Literal[
     "octave_k3v3_compact",
     "ultraquant_4bit",
     "int4_per_token_head",
+    "qsa_iq4_nl",
     "int8_per_token_head",
     "fp8_per_token_head",
     "nvfp4",
