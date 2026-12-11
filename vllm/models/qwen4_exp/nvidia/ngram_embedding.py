@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp n-gram embeddings with device, host, disk and peer storage."""
 
+import hashlib
+import json
 import mmap
 import os
 from collections.abc import Iterable
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -193,6 +196,126 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                     f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
                     f"truncated at offset {offset}"
                 )
+
+
+class Qwen4ExpPLEQ8HostEmbedding(
+    Qwen4ExpPLEHostMemoryEmbedding, WeightReloadValidator
+):
+    """Gather GGML Q8_0 rows from an ETP-sharded table in system RAM."""
+
+    _BLOCK_VALUES = 32
+    _BLOCK_BYTES = 34
+    _SOURCE_MODEL = "Qwen/Qwen4-35B-A3B"
+    _SOURCE_REVISION = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+    _SOURCE_INDEX = "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+    _SHARD_COUNT = 128
+
+    def __init__(self, *args, q8_sidecar: Path, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._q8_sidecar = q8_sidecar
+        self._q8_weight: torch.Tensor | None = None
+
+    def validate_weight_reload(self) -> None:
+        raise RuntimeError("Reloading Qwen4 host Q8_0 weights requires a worker restart.")
+
+    def allocate_embedding_weight(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        # The zero-row parameter supplies the layout for existing row staging.
+        return torch.empty(0, embedding_dim, dtype=dtype, device="cpu")
+
+    def bind_file_shards(self) -> None:
+        if self._q8_weight is not None:
+            return
+        path = self._q8_sidecar
+        with (path / "ple-q8_0.json").open(encoding="utf-8") as file:
+            manifest = json.load(file)
+        dim = self.embedding_dim
+        row_bytes = dim // self._BLOCK_VALUES * self._BLOCK_BYTES
+        total_rows = self.org_vocab_size
+        shards = manifest["shards"]
+        if (
+            manifest["format"] != "ggml-q8_0-rows-v1"
+            or manifest["source_model"] != self._SOURCE_MODEL
+            or manifest["source_revision"] != self._SOURCE_REVISION
+            or manifest["source_index_sha256"] != self._SOURCE_INDEX
+            or dim != 128
+            or manifest["embedding_dim"] != dim
+            or manifest["rows"] != total_rows
+            or manifest["bytes_per_row"] != row_bytes
+            or manifest["bytes"] != total_rows * row_bytes
+            or len(shards) != self._SHARD_COUNT
+        ):
+            raise ValueError("Invalid Qwen4 BF16-to-Q8_0 PLE manifest")
+
+        start = self.shard_indices.org_vocab_start_index
+        end = self.shard_indices.org_vocab_end_index
+        # Private anonymous CPU RAM. File mappings are only used during loading.
+        packed = torch.empty((end - start, row_bytes), dtype=torch.uint8, device="cpu")
+        cursor = start
+        rows_per_shard = (total_rows + self._SHARD_COUNT - 1) // self._SHARD_COUNT
+        for index, shard in enumerate(shards):
+            row_start = index * rows_per_shard
+            row_end = min(row_start + rows_per_shard, total_rows)
+            file_name = f"shard_{index:03d}.q8_0"
+            if (
+                shard["path"] != file_name
+                or shard["row_start"] != row_start
+                or shard["rows"] != row_end - row_start
+            ):
+                raise ValueError(f"Invalid Q8_0 PLE row range for shard {index}")
+            lo, hi = max(row_start, start), min(row_end, end)
+            if lo >= hi:
+                continue
+            if lo != cursor:
+                raise ValueError(f"Missing Q8_0 PLE rows at {cursor}")
+            shard_path = path / file_name
+            size = (row_end - row_start) * row_bytes
+            with shard_path.open("rb") as file:
+                if os.fstat(file.fileno()).st_size != size:
+                    raise ValueError(f"Wrong size for Q8_0 PLE shard {shard_path}")
+                with mmap.mmap(file.fileno(), size, access=mmap.ACCESS_COPY) as mapped:
+                    if hashlib.sha256(mapped).hexdigest() != shard["sha256"]:
+                        raise ValueError(f"Q8_0 PLE checksum mismatch for {shard_path}")
+                    rows = torch.frombuffer(mapped, dtype=torch.uint8).view(-1, row_bytes)
+                    packed[lo - start : hi - start].copy_(
+                        rows[lo - row_start : hi - row_start]
+                    )
+                    del rows
+            cursor = hi
+        if cursor != end:
+            raise ValueError("Sidecar does not cover all rank-owned Q8_0 PLE rows")
+        self._q8_weight = packed
+        logger.info(
+            "Loaded Qwen4 Q8_0 PLE into CPU RAM on ETP rank %d: rows [%d, %d), "
+            "%d bytes; GPU holds only step staging.",
+            self.tp_rank,
+            start,
+            end,
+            packed.numel(),
+        )
+
+    def _gather_host_rows(self, ids: torch.Tensor) -> None:
+        if self._q8_weight is None:
+            raise RuntimeError("Qwen4 Q8_0 PLE table was not loaded")
+        flat = ids.flatten()
+        if ((flat < 0) | (flat >= self.org_vocab_size)).any():
+            raise IndexError("Qwen4 Q8_0 PLE row ID is out of range")
+        start = self.shard_indices.org_vocab_start_index
+        end = self.shard_indices.org_vocab_end_index
+        unowned = (flat < start) | (flat >= end)
+        local = (flat - start).masked_fill_(unowned, 0)
+        blocks = self._q8_weight.index_select(0, local).view(
+            flat.numel(), self.embedding_dim // self._BLOCK_VALUES, self._BLOCK_BYTES
+        )
+        scale = blocks[..., :2].contiguous().view(torch.float16).float()
+        values = blocks[..., 2:].view(torch.int8).float().mul_(scale)
+        values.masked_fill_(unowned[:, None, None], 0)
+        out = self._planes["weight"][1][: ids.shape[0]]
+        out.copy_(values.view_as(out))
 
 
 class Qwen4ExpPLEPoolEmbedding(Qwen4ExpPLEDeviceEmbedding, WeightReloadValidator):
@@ -426,16 +549,39 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         divisor = int(config.make_ngram_vocab_size_divisible_by)
         padded_vocab_size = round_up(total_vocab_size, divisor)
         embedding_prefix = f"{prefix}.ngram_embedding"
-        embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
-            quant_config,
-            embedding_prefix,
-            getattr(config, "ple_embedding_dtype", None),
-        )
+        vllm_config = get_current_vllm_config()
+        engram_config = vllm_config.engram_config
+        sidecar_env = os.environ.get("VLLM_QWEN4_PLE_Q8_SIDECAR")
+        sidecar = Path(sidecar_env) if sidecar_env else None
+        if sidecar is not None:
+            if not sidecar.is_absolute():
+                raise ValueError("VLLM_QWEN4_PLE_Q8_SIDECAR requires an absolute path")
+            if (
+                engram_config is None
+                or not engram_config.cpu_offload
+                or engram_config.disk_offload
+                or engram_config.peer_group_size
+                or engram_config.dp_shared_memory
+                or engram_config.use_thp
+                or vllm_config.load_config.load_format not in ("auto", "safetensors")
+            ):
+                raise ValueError(
+                    "Qwen4 Q8_0 PLE requires ordinary CPU offload and "
+                    "the auto or safetensors loader."
+                )
+            embedding_quant_method = Qwen4ExpPLEUnquantizedEmbeddingMethod()
+        else:
+            embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+                quant_config,
+                embedding_prefix,
+                getattr(config, "ple_embedding_dtype", None),
+            )
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
-        engram_config = get_current_vllm_config().engram_config
         embedding_cls: type[Qwen4ExpPLEEmbedding] = (
-            Qwen4ExpPLEPoolEmbedding
+            Qwen4ExpPLEQ8HostEmbedding
+            if sidecar is not None
+            else Qwen4ExpPLEPoolEmbedding
             if engram_config is not None and engram_config.peer_group_size
             else Qwen4ExpPLEDiskOffloadEmbedding
             if engram_config is not None and engram_config.disk_offload
@@ -460,6 +606,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if embedding_cls in (
             Qwen4ExpPLEDiskOffloadEmbedding,
             Qwen4ExpPLEHostMemoryEmbedding,
+            Qwen4ExpPLEQ8HostEmbedding,
         ):
             embedding_quant_method.supports_pre_processed_weights = False
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
@@ -480,6 +627,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             max_total_tokens=max_total_tokens,
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
+            **({"q8_sidecar": sidecar} if sidecar is not None else {}),
         )
         if self.ngram_embedding.supports_prefetch:
             # The side-stream lookup outlives eager-break args, whose
@@ -733,7 +881,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"NVFP4 PLE shard {shard_index} {suffix} requires "
                         f"{parameter.dtype}, got {loaded_weight.dtype}"
                     )
-                if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
+                if isinstance(embedding, Qwen4ExpPLEQ8HostEmbedding):
+                    if loaded_weight.dtype != torch.bfloat16:
+                        raise ValueError("Q8_0 PLE can replace only original BF16 rows")
+                elif isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
                     embedding.accept_checkpoint_shard(
                         shard_index, loaded_weight, shard_size, suffix
                     )
@@ -765,6 +916,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 for name, _ in regular_weights:
                     if name == "ngram_embedding.weight":
                         embedding.record_checkpoint_rows(0, embedding.org_vocab_size)
+        if isinstance(embedding, Qwen4ExpPLEQ8HostEmbedding):
+            # The empty parameter's actual Q8_0 storage is bound after load.
+            loaded.add("ngram_embedding.weight")
         return loaded
 
 
