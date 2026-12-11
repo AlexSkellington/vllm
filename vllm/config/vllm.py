@@ -1717,6 +1717,18 @@ class VllmConfig:
         self._limit_max_model_len_to_draft()
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
+        if (
+            self.cache_config.cache_dtype == "qsa_iq4_nl"
+            and self.model_config is not None
+            and self.model_config.architecture
+            not in (
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpMTP",
+            )
+        ):
+            raise ValueError("qsa_iq4_nl requires a Qwen4 sparse-attention model")
         self._resolve_and_verify_engram_config()
 
         self._check_supports_watermarking()
