@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -48,6 +49,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.lab_ampere_prefill import PrefillChunkProfile
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -402,6 +404,28 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        self.lab_prefill_profile = None
+        profile_file = os.environ.get("VLLM_LAB_AMPERE_PREFILL_PROFILE")
+        if profile_file is not None:
+            if (
+                not self.scheduler_config.enable_chunked_prefill
+                or self.is_encoder_decoder
+                or vllm_config.kv_transfer_config is not None
+                or self.parallel_config.prefill_context_parallel_size != 1
+                or self.parallel_config.decode_context_parallel_size != 1
+            ):
+                raise ValueError(
+                    "The lab prefill profile requires local chunked decoder prefill"
+                )
+            self.lab_prefill_profile = PrefillChunkProfile.load(
+                profile_file,
+                max_batch_tokens=min(
+                    self.scheduler_config.max_num_batched_tokens,
+                    self.max_num_scheduled_tokens,
+                ),
+                alignment=self.hash_block_size,
+            )
+            logger.info("Lab context-aware prefill profile active: %s", profile_file)
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
@@ -810,8 +834,9 @@ class Scheduler(SchedulerInterface):
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        num_eligible_reqs = num_running + num_waiting
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
-            num_running + num_waiting
+            num_eligible_reqs
         )
 
         # First, schedule the RUNNING requests.
@@ -865,6 +890,18 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+
+            if (
+                self.lab_prefill_profile is not None
+                and num_eligible_reqs == 1
+                and not request.has_encoder_inputs
+                and request.num_computed_tokens < request.num_prompt_tokens
+            ):
+                num_new_tokens = self.lab_prefill_profile.cap(
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                )
 
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
@@ -1438,6 +1475,18 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
+
+                    if (
+                        self.lab_prefill_profile is not None
+                        and num_eligible_reqs == 1
+                        and not request.has_encoder_inputs
+                        and num_computed_tokens < request.num_prompt_tokens
+                    ):
+                        num_new_tokens = self.lab_prefill_profile.cap(
+                            num_computed_tokens,
+                            num_new_tokens,
+                            self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                        )
 
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
