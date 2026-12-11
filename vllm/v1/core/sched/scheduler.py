@@ -389,7 +389,6 @@ class Scheduler(SchedulerInterface):
                     self.scheduler_config.max_num_batched_tokens,
                     self.max_num_scheduled_tokens,
                 ),
-                alignment=self.hash_block_size,
             )
             logger.info("Lab context-aware prefill profile active: %s", profile_file)
         # Mamba managers already account for their speculative state blocks.
