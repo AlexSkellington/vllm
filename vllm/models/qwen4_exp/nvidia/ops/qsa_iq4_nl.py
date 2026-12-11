@@ -36,10 +36,35 @@ def load_iq4_nl(rows, dim, valid):
     group = rows + (dim // 32) * 18
     packed = tl.load(group + 2 + dim % 16, valid, other=0).to(tl.int32)
     code = (packed >> ((dim // 16 % 2) * 4)) & 15
-    lo = tl.load(group, valid, other=0).to(tl.uint16)
-    hi = tl.load(group + 1, valid, other=0).to(tl.uint16)
-    scale = (lo | (hi << 8)).to(tl.uint16).to(tl.float16, bitcast=True)
+    # IQ4_NL groups and cache strides are even, so the scale is aligned.
+    scale = tl.load(group.to(tl.pointer_type(tl.float16)), valid, other=0)
     return _iq4_nl_level(code).to(tl.float32) * scale.to(tl.float32)
+
+
+@triton.jit
+def quantize_iq4_query(query, BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr):
+    q = query.to(tl.float32).reshape(BLOCK_M, HEAD_DIM // 32, 32).permute(1, 0, 2)
+    amax = tl.max(tl.abs(q), axis=2)
+    scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+    q = tl.extra.cuda.libdevice.rint(q / scale[:, :, None])
+    return tl.clamp(q, -127.0, 127.0).to(tl.int8), scale
+
+
+@triton.jit
+def score_iq4_int8(query, query_scale, rows, valid, HEAD_DIM: tl.constexpr):
+    groups = tl.arange(0, HEAD_DIM // 32)
+    dim = tl.arange(0, 32)
+    starts = rows[None, :] + groups[:, None] * 18
+    scale = tl.load(starts.to(tl.pointer_type(tl.float16)), valid[None, :], other=0)
+    packed = tl.load(
+        starts[:, None, :] + 2 + dim[None, :, None] % 16, valid[None, None, :], other=0
+    )
+    code = (packed.to(tl.int32) >> (4 * (dim[None, :, None] // 16))) & 15
+    keys = _iq4_nl_level(code)
+    dots = tl.dot(query, keys, out_dtype=tl.int32).to(tl.float32)
+    return tl.sum(
+        dots * (query_scale[:, :, None] * scale[:, None, :].to(tl.float32)), axis=0
+    )
 
 
 @triton.jit

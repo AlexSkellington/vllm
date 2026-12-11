@@ -113,4 +113,8 @@ def test_paged_iq4_nl_qsa(prefill):
         q, real_keys.contiguous(), real_values.contiguous(), *args, **kwargs
     )
     assert actual.isfinite().all()
-    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.007)
+    diff = (actual.float() - expected.float()).abs()
+    print(
+        "q8 attention accuracy", float(diff.max()), float(diff.square().mean().sqrt())
+    )
+    torch.testing.assert_close(actual, expected, atol=0.009, rtol=0.03)

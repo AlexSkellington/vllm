@@ -12,12 +12,15 @@ the K and V pair occupies 288 bytes per KV head per token, versus
 512 bytes for raw FP8. The measured pool size also depends on the
 indexer, Mamba state, page alignment, CUDA Graphs, and workspace.
 
-The Triton sparse attention kernel expands K and V inside each tile.
-Both attention matrix products use BF16 Tensor Core instructions on
-SM86 with FP32 accumulation and the existing split-K softmax merge.
-The writer and nonlinear codebook expansion use scalar integer and
-floating-point instructions. This cache implementation uses BF16
-attention operands even when the routed experts use INT8 Tensor Cores.
+The Triton sparse attention kernel expands the packed keys into signed
+INT8 inside each tile. It quantizes each query group of 32 to signed
+INT8, accumulates each query–key group on SM86 INT8 Tensor Cores and
+applies both groups' scales before summing the scores in FP32. The
+existing FP32 online softmax and split-K merge handle the sparse
+selection. Values expand into BF16 Tensor Core operands for the
+probability–value product, with FP32 accumulation. The writer and
+nonlinear codebook expansion use scalar integer and floating-point
+instructions.
 
 Use local paged K/V with a uniform main cache format and context
 parallel size one. The upstream `int4_per_token_head` option requires

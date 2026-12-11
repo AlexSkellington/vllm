@@ -14,7 +14,11 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selection_count,
     qsa_selection_width,
 )
-from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import load_iq4_nl
+from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import (
+    load_iq4_nl,
+    quantize_iq4_query,
+    score_iq4_int8,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.kv_cache_interface import iq4_nl_row_bytes
@@ -78,6 +82,11 @@ def _is_sm90() -> bool:
 def _is_sm100() -> bool:
     """True on sm_100 (B200/GB200): selects the sm_100 tuning table."""
     return current_platform.get_device_capability() == (10, 0)
+
+
+@lru_cache(maxsize=1)
+def _iq4_decode_split_target() -> int:
+    return 2 * current_platform.num_compute_units()
 
 
 @triton.jit(
@@ -162,6 +171,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
     if query.dtype == tl.uint8:
         query = _maybe_dequant(query)
+    if IQ4_NL:
+        query_i8, query_scale = quantize_iq4_query(query, BLOCK_M, HEAD_DIM)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -219,12 +230,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         key_rows += kv_head * stride_k_head
         value_rows += kv_head * stride_v_head
         if IQ4_NL:
-            keys = load_iq4_nl(
-                key_rows[None, :], dim_offsets[:, None], valid[None, :]
-            ).to(tl.bfloat16)
-            values = load_iq4_nl(
-                value_rows[:, None], dim_offsets[None, :], valid[:, None]
-            ).to(tl.bfloat16)
+            scores = score_iq4_int8(query_i8, query_scale, key_rows, valid, HEAD_DIM)
         else:
             keys = tl.load(
                 key_rows[None, :] + dim_offsets[:, None], mask=valid[None, :], other=0.0
@@ -239,7 +245,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             )
             # FP16 matches the range needed by online-softmax probabilities.
             values = _maybe_dequant(values)
-        scores = tl.dot(query, keys)
+            scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16; for fp8
         # caches the K dequant scale is already folded into softmax_scale on the
         # host.
@@ -250,6 +256,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
+        if IQ4_NL:
+            # Decode V after QK to keep K and V fragments from competing for registers.
+            values = load_iq4_nl(
+                value_rows[:, None], dim_offsets[None, :], valid[:, None]
+            ).to(tl.bfloat16)
         accumulator = tl.dot(
             probabilities.to(values.dtype),
             values,
@@ -662,6 +673,7 @@ def _select_config(
     use_prefill_config: bool,
     num_columns: int,
     is_fp8: bool = False,
+    iq4_nl: bool = False,
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
@@ -673,7 +685,15 @@ def _select_config(
     _select_sm100_config.
     """
     base_programs = num_rows * num_kv_heads
-    if _is_sm120():
+    if iq4_nl:
+        # Four warps share the compressed tile. Prefill uses two short
+        # splits; decode has more splits to populate the available SMs.
+        BLOCK_N, num_warps = (16 if use_prefill_config else 32), 4
+        if use_prefill_config:
+            target_splits = 2
+        else:
+            target_splits = max(1, min(32, _iq4_decode_split_target() // base_programs))
+    elif _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )
@@ -893,7 +913,12 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        q.shape[0],
+        k_cache.shape[2],
+        use_prefill_config,
+        selection_width,
+        is_fp8,
+        iq4_nl,
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -964,7 +989,7 @@ def _qsa_sparse_paged_splitk(
         else 0,
         IQ4_NL=iq4_nl,
         num_warps=partial_warps,
-        num_stages=2,
+        num_stages=1 if iq4_nl else 2,
         launch_pdl=use_pdl,
     )
     if num_splits == 1:
@@ -1036,7 +1061,12 @@ def warmup_qsa_sparse_paged_attention(
     # Every config the dispatch can pick for this group size.
     profiles = {
         _select_config(
-            num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
+            num_rows,
+            num_kv_heads,
+            use_prefill_config,
+            selection_width,
+            is_fp8,
+            is_iq4_nl,
         )
         for num_rows in range(1, 8193)
         for use_prefill_config in (False, True)
@@ -1149,7 +1179,7 @@ def warmup_qsa_sparse_paged_attention(
             else 0,
             IQ4_NL=is_iq4_nl,
             num_warps=warps,
-            num_stages=2,
+            num_stages=1 if is_iq4_nl else 2,
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
         )
