@@ -23,26 +23,30 @@ def iq4_nl_split_workspace_bytes(
 
 @triton.jit
 def _iq4_nl_level(code):
-    # Signed IQ4_NL table in four consecutive little-endian words.
-    level = tl.inline_asm_elementwise(
+    # Map four codes per register with two 8-entry byte permutations.
+    # The fourth bit of each code selects the corresponding table half.
+    return tl.inline_asm_elementwise(
         asm="""
         {
-          .reg .b32 sel, lo, hi;
-          .reg .pred upper;
-          and.b32 sel, $1, 7;
+          .reg .b32 even, odd, pairs, sel, lo, hi, upper;
+          and.b32 even, $1, 0x00070007;
+          shr.b32 odd, $1, 4;
+          and.b32 odd, odd, 0x00700070;
+          or.b32 pairs, even, odd;
+          prmt.b32 sel, pairs, 0, 0x4420;
           prmt.b32 lo, 0xbfad9881, 0xf6eaddcf, sel;
           prmt.b32 hi, 0x26190d01, 0x71594535, sel;
-          setp.ge.u32 upper, $1, 8;
-          selp.b32 $0, hi, lo, upper;
+          shl.b32 upper, $1, 4;
+          prmt.b32 upper, upper, upper, 0xba98;
+          lop3.b32 $0, lo, hi, upper, 0xd8;
         }
         """,
         constraints="=r,r",
-        args=[code.to(tl.int32)],
-        dtype=tl.int32,
+        args=[code.to(tl.uint8)],
+        dtype=tl.int8,
         is_pure=True,
-        pack=1,
+        pack=4,
     )
-    return level.to(tl.int8)
 
 
 @triton.jit
