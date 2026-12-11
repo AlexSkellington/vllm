@@ -22,6 +22,13 @@ def test_iq4_nl_page_accounting():
     assert spec.page_size_bytes == 16 * 2 * 288
 
 
+def test_iq4_nl_workspace_budget():
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import iq4_nl_split_workspace_bytes
+
+    assert iq4_nl_split_workspace_bytes(4096, 6, 8, 256) == 4096 * 2 * 8 * 257 * 4
+    assert iq4_nl_split_workspace_bytes(512, 64, 8, 256) == 64 * 32 * 8 * 257 * 4
+
+
 def unpack_iq4_nl(packed):
     codebook = torch.tensor(
         [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],

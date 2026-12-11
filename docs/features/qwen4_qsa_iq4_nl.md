@@ -30,3 +30,26 @@ Run `pytest tests/models/qwen4_exp/test_qsa_iq4_nl.py` on SM86 for the
 writer, page-accounting, and prefill/decode parity checks. Compare
 against the FP8 configuration on matched model and request settings
 before enabling it in a live service.
+
+## Dual RTX 3090 qualification
+
+The two arms used the same mixed W4A8/W5A8 Qwen4-35B-A3B checkpoint,
+TP2, MTP with two draft tokens, and a 4,096-token prefill ceiling.
+Both advertised the native 1,048,576-token maximum. The memory target
+was 0.92 for the FP8 production control and 0.83 for the IQ4_NL canary.
+The table shows medians of two cold synthetic prompts per context.
+
+| Prompt tokens | FP8 TTFT | IQ4_NL TTFT | FP8 decode | IQ4_NL decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 0.402 s | 0.453 s | 216.1 tok/s | 226.1 tok/s |
+| 64,000 | 6.485 s | 7.568 s | 258.3 tok/s | 252.3 tok/s |
+| 192,000 | 20.505 s | 23.824 s | 238.3 tok/s | 238.4 tok/s |
+| 262,000 | 28.959 s | 33.529 s | 252.7 tok/s | 265.5 tok/s |
+
+The settled VRAM readings decreased by 2,212 MiB per GPU. The allocator
+reported 1,222,746 KV tokens for IQ4_NL and 1,117,369 for FP8 at those
+memory targets. The IQ4_NL trial passed streaming, structured output,
+tool calling and retrieval through 511,761 input tokens. All 16 answers
+on the small reasoning-enabled suite were semantically correct.
+Exact-format compliance was 12/16 on IQ4_NL and 14/16 in the earlier
+FP8 trial. FP8 remains the AS1 production default for faster prefill.

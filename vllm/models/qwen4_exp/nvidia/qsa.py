@@ -76,7 +76,7 @@ from .ops.qsa_flashinfer import (
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
-from .ops.qsa_iq4_nl import qsa_store_iq4_nl_cache
+from .ops.qsa_iq4_nl import iq4_nl_split_workspace_bytes, qsa_store_iq4_nl_cache
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -1065,6 +1065,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if self.impl.is_iq4_nl:
+                    logits_bytes += iq4_nl_split_workspace_bytes(
+                        cfg.scheduler_config.max_num_batched_tokens,
+                        decode_tokens,
+                        self.num_heads,
+                        self.head_dim,
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,

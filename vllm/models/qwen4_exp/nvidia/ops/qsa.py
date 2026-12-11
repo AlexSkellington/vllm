@@ -15,6 +15,8 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selection_width,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import (
+    IQ4_NL_MAX_DECODE_SPLITS,
+    IQ4_NL_PREFILL_SPLITS,
     load_iq4_nl,
     quantize_iq4_query,
     score_iq4_int8,
@@ -690,9 +692,15 @@ def _select_config(
         # splits; decode has more splits to populate the available SMs.
         BLOCK_N, num_warps = (16 if use_prefill_config else 32), 4
         if use_prefill_config:
-            target_splits = 2
+            target_splits = IQ4_NL_PREFILL_SPLITS
         else:
-            target_splits = max(1, min(32, _iq4_decode_split_target() // base_programs))
+            target_splits = max(
+                1,
+                min(
+                    IQ4_NL_MAX_DECODE_SPLITS,
+                    _iq4_decode_split_target() // base_programs,
+                ),
+            )
     elif _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8

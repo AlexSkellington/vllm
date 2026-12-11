@@ -6,6 +6,21 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+IQ4_NL_PREFILL_SPLITS = 2
+IQ4_NL_MAX_DECODE_SPLITS = 32
+
+
+def iq4_nl_split_workspace_bytes(
+    max_prefill_tokens: int, max_decode_tokens: int, num_heads: int, head_size: int
+) -> int:
+    """Upper bound for FP32 partial outputs and log-sum-exp values."""
+    rows = max(
+        IQ4_NL_PREFILL_SPLITS * max_prefill_tokens,
+        IQ4_NL_MAX_DECODE_SPLITS * max_decode_tokens,
+    )
+    return rows * num_heads * (head_size + 1) * 4
+
+
 @triton.jit
 def _iq4_nl_level(code):
     # Signed IQ4_NL table in four consecutive little-endian words.
