@@ -19,12 +19,15 @@ envelope. The numbers are illustrative.
 ```json
 {
   "version": 1,
+  "chunk_alignment": 16,
   "stages": [[0, 2048], [32768, 4096], [65536, 1024]],
   "kv_low_watermark_blocks": 128,
   "kv_pressure_chunk_tokens": 512
 }
 ```
 
+Use `chunk_alignment` to constrain the profiled chunk sizes independently of
+the KV cache page geometry. Its default is one token.
 Profiles may lower the scheduled chunk per request. Workers still profile
 peak workspace and CUDA Graph allocations for the configured
 `max_num_batched_tokens`, and the existing allocator enforces block

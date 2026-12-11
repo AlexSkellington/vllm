@@ -16,13 +16,14 @@ class PrefillChunkProfile:
     pressure_chunk: int
 
     @classmethod
-    def load(cls, filename: str, *, max_batch_tokens: int, alignment: int):
+    def load(cls, filename: str, *, max_batch_tokens: int):
         """Read a validated profile once, before accepting requests."""
-        if max_batch_tokens < alignment or alignment < 1:
-            raise ValueError("prefill profile requires a valid aligned token envelope")
         data = json.loads(Path(filename).read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("version") != 1:
             raise ValueError("prefill profile schema version must be 1")
+        alignment = data.get("chunk_alignment", 1)
+        if type(alignment) is not int or not 1 <= alignment <= max_batch_tokens:
+            raise ValueError("prefill profile requires a valid aligned token envelope")
         rows = data.get("stages")
         if not isinstance(rows, list) or not rows:
             raise ValueError("prefill profile stages must be a non-empty list")
