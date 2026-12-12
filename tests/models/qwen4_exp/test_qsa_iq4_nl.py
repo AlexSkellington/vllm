@@ -4,6 +4,7 @@
 
 import pytest
 import torch
+
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, get_kv_quant_mode
 
 
@@ -30,16 +31,12 @@ def test_iq4_nl_workspace_budget():
 
 
 def unpack_iq4_nl(packed):
-    codebook = torch.tensor(
-        [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
-        dtype=torch.float32,
-        device=packed.device,
+    from vllm.v1.attention.ops.iq4_nl_kv import (
+        IQ4_NL_KV_PLANAR,
+        unpack_iq4_nl_rows,
     )
-    groups = packed.unflatten(-1, (-1, 18))
-    scale = groups[..., :2].contiguous().view(torch.float16).float()
-    payload = groups[..., 2:].long()
-    codes = torch.cat((payload & 15, payload >> 4), dim=-1)
-    return (codebook[codes] * scale).flatten(-2).to(torch.bfloat16)
+
+    return unpack_iq4_nl_rows(packed, planar=IQ4_NL_KV_PLANAR)
 
 
 def reference_iq4_nl(rows):
@@ -70,8 +67,11 @@ def reference_iq4_nl(rows):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA SM86")
 @pytest.mark.parametrize("prefill", [False, True])
 def test_paged_iq4_nl_qsa(prefill):
+    # Also run with VLLM_IQ4_NL_KV_V2=1, VLLM_IQ4_NL_KV_PLANAR=1 and
+    # VLLM_IQ4_NL_KV_FUSED_STORE=1: the codec flags are read at import.
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
     from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import qsa_store_iq4_nl_cache
+    from vllm.v1.attention.ops.iq4_nl_kv import store_iq4_nl_kv_pair
 
     if torch.cuda.get_device_capability() != (8, 6):
         pytest.skip("requires NVIDIA SM86")
@@ -91,8 +91,7 @@ def test_paged_iq4_nl_qsa(prefill):
         (pages, kv_heads, page_size, 288), 0xA5, dtype=torch.uint8, device=device
     )
     key_cache, value_cache = storage.transpose(1, 2).split(144, dim=-1)
-    qsa_store_iq4_nl_cache(key_cache, slots, keys)
-    qsa_store_iq4_nl_cache(value_cache, slots, values)
+    store_iq4_nl_kv_pair(key_cache, value_cache, slots, keys, values)
     saved = storage.clone()
     ignored = torch.tensor([-1, pages * page_size], dtype=torch.int64, device=device)
     qsa_store_iq4_nl_cache(key_cache, ignored, keys[:2])
