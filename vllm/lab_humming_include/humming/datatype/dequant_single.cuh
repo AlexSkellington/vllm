@@ -174,6 +174,23 @@ CUDA_INLINE uint32_t iq4nl_to_f16(uint32_t val) {
 
 template <class SourceType, class TargetType, bool kHasZeroPoint, bool kIsFpZeroPoint>
 CUDA_INLINE uint32_t dequant_single(uint32_t val, const uint32_t &zp_val) {
+  if constexpr (SourceType::kIsSignBinary) {  // Alex_C.T W1: bit b -> 2b - 1
+    static_assert(SourceType::kBits == 1 && !kHasZeroPoint);
+    if constexpr (std::is_same<TargetType, Int8>::value) {
+      // per byte: (b << 1 | 0x80) - 1 = 0x7F or 0x81, ^ 0x80 -> 0xFF (-1) or 0x01 (+1); no borrow crosses bytes
+      const uint32_t x = (val & 0x01010101u) << 1;
+      return ((x | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+    } else {
+      static_assert(TargetType::kIsFloatingPointType && TargetType::kBits == 16);
+      using scalar_t2 = typename F16Conversion<TargetType>::scalar_t2;
+      uint32_t b = uint_to_f16<UInt1, TargetType, false, true>(val, 0);   // exact 0.0 / 1.0 pair
+      uint32_t two = 0x40004000u;                                          // 2.0 pair (same bits in f16 and bf16)
+      uint32_t minus_one = std::is_same<TargetType, Float16>::value ? 0xBC00BC00u : 0xBF80BF80u;
+      scalar_t2 r = __hfma2(*reinterpret_cast<scalar_t2 *>(&b), *reinterpret_cast<scalar_t2 *>(&two),
+                            *reinterpret_cast<scalar_t2 *>(&minus_one));
+      return *reinterpret_cast<uint32_t *>(&r);
+    }
+  } else
   if constexpr (SourceType::kIsLut) {
     static_assert(!kHasZeroPoint);
     if constexpr (std::is_same<TargetType, Int8>::value) {

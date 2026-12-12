@@ -50,6 +50,21 @@ def _register_codebook_dtypes() -> None:
 
     books = {"iq4nl": make("iq4nl", "Iq4nlType", int(3 * 1e7 + 4 * 1e4 + 8)),
              "iq4nl7": make("iq4nl7", "Iq4nl7Type", int(3 * 1e7 + 4 * 1e4 + 7))}
+
+    @dataclasses.dataclass(kw_only=True, repr=False)
+    class AlexCTBin1(hd.IntegerType):  # Alex_C.T 1-bit sign-binary (+-1) weights, C++ AlexCT_Bin1Type
+        __hash__ = hd.DataType.__hash__
+
+        def to_str(self):
+            return "alexct_bin1"
+
+        def to_cpp_str(self):
+            return "AlexCT_Bin1Type"
+
+        def id(self):
+            return int(3 * 1e7 + 1 * 1e4 + 1)
+
+    books["alexct_bin1"] = AlexCTBin1(is_signed=False, num_bits=1)
     for k, v in books.items():
         setattr(hd, k, v)
     for cls in (hd.DataType, hd.IntegerType):
