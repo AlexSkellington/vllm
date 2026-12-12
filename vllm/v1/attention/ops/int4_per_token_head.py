@@ -12,12 +12,13 @@ kernel, the RHT transform, and the public `reshape_and_cache_int4` /
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
 
 from vllm.platforms import current_platform
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import largest_power_of_2_divisor
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
@@ -41,6 +42,15 @@ float8_info = torch.finfo(current_platform.fp8_dtype())
 
 # 2 x int4 packed per storage byte.
 _INT4_PACKING_FACTOR = 2
+
+# Tensor-core mode of the read kernel's dots (VLLM_INT4_KV_ATTN_DOT):
+# tf32 (default): Q.K and P.V in fp32 inputs (TF32 MMA).
+# half: Q.K in the query dtype (bf16/fp16; the 0..15 codes are exact, so the
+#   products equal TF32's) and P.V in fp16 with P scaled per tile.
+# int8: Q quantized per 32 dims (q8_0 style, as llama.cpp's DP4A routes do),
+#   Q.K on INT8 MMA, P.V as in half.
+_DOT_MODES = {"tf32": 0, "half": 1, "bf16": 1, "int8": 2}
+INT4_KV_ATTN_DOT = _DOT_MODES[os.environ.get("VLLM_INT4_KV_ATTN_DOT", "tf32").lower()]
 
 
 # ----------------------------------------------------------------------
@@ -351,6 +361,7 @@ def _attn_packed(
     v_cache_delta: tl.int64,
     K_ALIGN: tl.constexpr,
     V_ALIGN: tl.constexpr,
+    DOT_MODE: tl.constexpr = 0,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -430,6 +441,23 @@ def _attn_packed(
 
     # INT4 asymmetric correction needs sum(Q) per row.
     Q_sum = tl.sum(Q_s0, axis=1) + tl.sum(Q_s1, axis=1)
+    if DOT_MODE == 1:
+        Q_s0 = Q_s0.to(query_ptr.dtype.element_ty)
+        Q_s1 = Q_s1.to(query_ptr.dtype.element_ty)
+    elif DOT_MODE == 2:
+        # Per 32-dim group (16 packed bytes): dims interleaved as 2j + stream.
+        NUM_GROUPS: tl.constexpr = PACKED_HEAD_PADDED // 16
+        Q_g = tl.join(
+            Q_s0.reshape(BLOCK_M, NUM_GROUPS, 16),
+            Q_s1.reshape(BLOCK_M, NUM_GROUPS, 16),
+        )
+        Q_g = Q_g.reshape(BLOCK_M, NUM_GROUPS, 32).permute(1, 0, 2)
+        Q_amax = tl.max(tl.abs(Q_g), axis=2)
+        Q_scale = tl.where(Q_amax > 0.0, Q_amax * (1.0 / 127.0), 1.0)
+        Q_i8 = tl.clamp(tldevice.rint(Q_g / Q_scale[:, :, None]), -127.0, 127.0)
+        # Match the zero-point correction to the quantized query.
+        Q_sum = tl.sum(tl.sum(Q_i8, axis=2) * Q_scale, axis=0)
+        Q_i8 = Q_i8.to(tl.int8)
 
     block_table_offset = seq_idx * block_table_stride
 
@@ -504,11 +532,13 @@ def _attn_packed(
         # Dequantize KV.  INT4 unpacks nibbles as plain uint [0..15];
         # the zero-point is applied on the score side.
         K_s0_u, K_s1_u = unpack_int4_nibbles(K_packed)
-        K_s0 = K_s0_u.to(tl.float32)
-        K_s1 = K_s1_u.to(tl.float32)
         V_s0_u, V_s1_u = unpack_int4_nibbles(V_packed)
-        V_s0 = V_s0_u.to(tl.float32)
-        V_s1 = V_s1_u.to(tl.float32)
+        if DOT_MODE == 0:
+            V_s0 = V_s0_u.to(tl.float32)
+            V_s1 = V_s1_u.to(tl.float32)
+        else:
+            V_s0 = V_s0_u.to(tl.float16)
+            V_s1 = V_s1_u.to(tl.float16)
 
         ks_idx = (
             physical_block_idx * stride_ks_blk
@@ -548,7 +578,21 @@ def _attn_packed(
         # softmax_scale * per-(token, head) k_scale in one mul.  INT4
         # subtracts the ``zp * sum(Q)`` correction term.
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        raw_dot = tl.dot(Q_s0, K_s0) + tl.dot(Q_s1, K_s1)
+        if DOT_MODE == 2:
+            K_g = tl.join(
+                K_s0_u.to(tl.int8).reshape(NUM_GROUPS, 16, TILE_SIZE),
+                K_s1_u.to(tl.int8).reshape(NUM_GROUPS, 16, TILE_SIZE),
+            )
+            K_g = K_g.permute(0, 1, 3, 2).reshape(NUM_GROUPS, 32, TILE_SIZE)
+            raw_dot = tl.sum(
+                tl.dot(Q_i8, K_g, out_dtype=tl.int32).to(tl.float32)
+                * Q_scale[:, :, None],
+                axis=0,
+            )
+        else:
+            raw_dot = tl.dot(Q_s0, K_s0_u.to(Q_s0.dtype)) + tl.dot(
+                Q_s1, K_s1_u.to(Q_s1.dtype)
+            )
         S += (raw_dot - Q_sum[:, None] * k_zp[None, :]) * (
             scale * k_token_head_scales[None, :]
         )
@@ -582,10 +626,18 @@ def _attn_packed(
 
         # Fuse v per-(token, head) scale into P.  INT4 also subtracts
         # the v-zero-point contribution from each stream once.
-        P_v = (P * v_token_head_scales[None, :]).to(tl.float32)
-        Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
-        acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
-        acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
+        if DOT_MODE == 0:
+            P_v = (P * v_token_head_scales[None, :]).to(tl.float32)
+            Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
+            acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
+            acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
+        else:
+            # Scale P by v_scale / tile max so fp16 P stays in [0, 1].
+            v_max = tl.maximum(tl.max(tl.abs(v_token_head_scales)), 1.0e-30)
+            P_v = (P * (v_token_head_scales * (1.0 / v_max))[None, :]).to(tl.float16)
+            Pv_zp_sum = tl.sum(P_v.to(tl.float32) * v_zp[None, :], axis=1)
+            acc_s0 += (tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]) * v_max
+            acc_s1 += (tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]) * v_max
 
     # Epilogue.  2D writes the final output with optional FP8 clamp;
     # 3D writes the per-segment partials (output / max / expsum) for
@@ -807,6 +859,7 @@ def _launch_packed_attn(
         v_cache_delta=v_cache_delta,
         K_ALIGN=k_align,
         V_ALIGN=v_align,
+        DOT_MODE=min(INT4_KV_ATTN_DOT, 2 if head_size >= 32 else 1),
     )
 
     if use_3d:

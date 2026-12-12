@@ -800,3 +800,36 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("dot", ["half", "int8"])
+@pytest.mark.parametrize("seq_threshold_3D", [0, 8])
+def test_int4_attention_dot_modes(dot, seq_threshold_3D, monkeypatch):
+    """VLLM_INT4_KV_ATTN_DOT variants against the TF32 kernel, 2D and 3D."""
+    from vllm.v1.attention.ops import int4_per_token_head as int4
+    from vllm.v1.attention.ops import triton_unified_attention as ua
+
+    outs = {}
+    run = ua.unified_attention
+
+    def capture(**kw):
+        if seq_threshold_3D:
+            heads, segs = kw["q"].shape[1], 16
+            kw.update(
+                seq_threshold_3D=seq_threshold_3D,
+                num_par_softmax_segments=segs,
+                softmax_segm_output=torch.empty(8, heads, segs, 128),
+                softmax_segm_max=torch.empty(8, heads, segs),
+                softmax_segm_expsum=torch.empty(8, heads, segs),
+            )
+        run(**kw)
+        outs.setdefault(int4.INT4_KV_ATTN_DOT, kw["out"].clone())
+
+    monkeypatch.setattr(ua, "unified_attention", capture)
+    for mode in ("tf32", dot):
+        monkeypatch.setattr(int4, "INT4_KV_ATTN_DOT", int4._DOT_MODES[mode])
+        test_triton_unified_attention_per_token_head_scale(
+            INT4_CONFIG, [(1, 128), (1, 64)], (8, 2), 128, 16, False
+        )
+    ref, out = outs[0], outs[int4._DOT_MODES[dot]]
+    torch.testing.assert_close(out, ref, atol=0.004 if dot == "half" else 0.02, rtol=0)
