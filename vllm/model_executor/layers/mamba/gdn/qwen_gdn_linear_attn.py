@@ -2669,9 +2669,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # AITER writes the prefill rows straight into core_attn_out;
                 # they follow the peeled decodes when there are no spec decodes.
                 prefill_out = None
-                if (
+                if spec_sequence_masks is None and (
                     self.gdn_prefill_backend == "aiter_flydsl"
-                    and spec_sequence_masks is None
+                    or (
+                        self.lab_prefill_options.inplace_prefill_out
+                        and core_attn_out.dtype == query_non_spec.dtype
+                        and core_attn_out.is_contiguous()
+                    )
                 ):
                     prefill_out = core_attn_out[
                         num_decode_tokens:num_actual_tokens

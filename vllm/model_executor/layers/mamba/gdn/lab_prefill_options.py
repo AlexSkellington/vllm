@@ -15,6 +15,10 @@ Model agnostic: every GDN layer built on `QwenGatedDeltaNetAttention`
 - `VLLM_GDN_INDEXED_FINAL_STATE=1`: on the indexed path, write each final
   state straight back into its cache row from the chunk kernel instead of
   returning it and running scatter_states. Default off.
+- `VLLM_GDN_PREFILL_INPLACE_OUT=1`: on the standard Triton/FLA prefill path,
+  let chunk_fwd_o write straight into the layer output (as the AITER backend
+  already does) instead of returning a fresh tensor that is then copied, plus
+  a torch.cat when decodes are peeled. Default off.
 """
 
 import os
@@ -40,6 +44,7 @@ class GDNPrefillOptions:
     indexed_prefill: bool
     indexed_prefill_max_tokens: int
     indexed_final_state: bool
+    inplace_prefill_out: bool
 
     @classmethod
     def from_env(cls, prefill_backend: str) -> "GDNPrefillOptions":
@@ -62,4 +67,5 @@ class GDNPrefillOptions:
             indexed_prefill=indexed,
             indexed_prefill_max_tokens=max_tokens,
             indexed_final_state=indexed and _flag("VLLM_GDN_INDEXED_FINAL_STATE"),
+            inplace_prefill_out=triton and _flag("VLLM_GDN_PREFILL_INPLACE_OUT"),
         )
