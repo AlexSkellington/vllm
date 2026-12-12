@@ -371,7 +371,7 @@ class Qwen4ExpPLEQ8PinnedEmbedding(
         # pinned placeholder row. The Q8_0 storage is bound after load.
         if torch.get_default_device().type == "meta":
             return torch.empty(0, embedding_dim, dtype=dtype, device="meta")
-        return torch.zeros(1, embedding_dim, dtype=dtype, pin_memory=True)
+        return torch.zeros(1, embedding_dim, dtype=dtype, device="cpu", pin_memory=True)
 
     def bind_file_shards(self) -> None:
         if self._q8_weight is not None:
