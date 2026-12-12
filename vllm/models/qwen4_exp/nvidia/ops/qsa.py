@@ -5,6 +5,7 @@
 from functools import lru_cache
 
 import torch
+
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
@@ -15,14 +16,22 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selection_width,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import (
-    IQ4_NL_MAX_DECODE_SPLITS,
+    IQ4_NL_DECODE_SPLITS_CAP,
     IQ4_NL_PREFILL_SPLITS,
-    load_iq4_nl,
-    quantize_iq4_query,
-    score_iq4_int8,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.attention.ops.iq4_nl_kv import (
+    IQ4_NL_KV_PLANAR,
+    IQ4_NL_KV_V2_K,
+    IQ4_NL_KV_V2_V,
+    iq4_nl_v2_query_dims,
+    load_iq4_nl,
+    pv_iq4_v2,
+    quantize_iq4_query,
+    score_iq4_int8,
+    score_iq4_int8_v2,
+)
 from vllm.v1.kv_cache_interface import iq4_nl_row_bytes
 
 
@@ -141,6 +150,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     IQ4_NL: tl.constexpr = False,
+    IQ4_V2_K: tl.constexpr = False,
+    IQ4_V2_V: tl.constexpr = False,
+    IQ4_PLANAR: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -161,12 +173,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     dim_offsets = tl.arange(0, HEAD_DIM)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
+    query_dims = dim_offsets
+    if IQ4_V2_K:
+        query_dims = iq4_nl_v2_query_dims(dim_offsets)
 
     query = tl.load(
         q_ptr
         + row * stride_q_row
         + (first_head + head_offsets[:, None]) * stride_q_head
-        + dim_offsets[None, :],
+        + query_dims[None, :],
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
@@ -178,7 +193,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    if IQ4_V2_V:
+        accumulator = tl.zeros((HEAD_DIM // 32, BLOCK_M, 32), dtype=tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     # softmax_scale is the host-side attention scale (1/sqrt(head_dim), with the
     # fp8 K dequant scale already pre-multiplied in); convert to log2 units once
     # here for the exp2-based online softmax.
@@ -231,7 +249,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         key_rows += kv_head * stride_k_head
         value_rows += kv_head * stride_v_head
-        if IQ4_NL:
+        if IQ4_V2_K:
+            scores = score_iq4_int8_v2(
+                query_i8, query_scale, key_rows, valid, HEAD_DIM, IQ4_PLANAR
+            )
+        elif IQ4_NL:
             scores = score_iq4_int8(query_i8, query_scale, key_rows, valid, HEAD_DIM)
         else:
             keys = tl.load(
@@ -258,19 +280,32 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
-        if IQ4_NL:
-            # Decode V after QK to keep K and V fragments from competing for registers.
-            values = load_iq4_nl(
-                value_rows[:, None], dim_offsets[None, :], valid[:, None]
-            ).to(tl.bfloat16)
-        accumulator = tl.dot(
-            probabilities.to(values.dtype),
-            values,
-            acc=accumulator * alpha[:, None],
-        )
+        if IQ4_V2_V:
+            accumulator = pv_iq4_v2(
+                accumulator * alpha[None, :, None],
+                probabilities,
+                value_rows,
+                valid,
+                HEAD_DIM,
+                IQ4_PLANAR,
+            )
+        else:
+            if IQ4_NL:
+                # Decode V after QK to keep K and V fragments from competing for
+                # registers.
+                values = load_iq4_nl(
+                    value_rows[:, None], dim_offsets[None, :], valid[:, None]
+                ).to(tl.bfloat16)
+            accumulator = tl.dot(
+                probabilities.to(values.dtype),
+                values,
+                acc=accumulator * alpha[:, None],
+            )
         normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
         max_value = next_max
 
+    if IQ4_V2_V:
+        accumulator = accumulator.permute(1, 0, 2).reshape(BLOCK_M, HEAD_DIM)
     has_values = normalizer > 0
     # Fold the fp8 V dequant scale (output_scale, 1.0 for bf16) into a per-row
     # reciprocal normalizer, so the output is a per-row multiply rather than a
@@ -697,7 +732,7 @@ def _select_config(
             target_splits = max(
                 1,
                 min(
-                    IQ4_NL_MAX_DECODE_SPLITS,
+                    IQ4_NL_DECODE_SPLITS_CAP,
                     _iq4_decode_split_target() // base_programs,
                 ),
             )
@@ -996,6 +1031,9 @@ def _qsa_sparse_paged_splitk(
         if physical_indices
         else 0,
         IQ4_NL=iq4_nl,
+        IQ4_V2_K=iq4_nl and IQ4_NL_KV_V2_K,
+        IQ4_V2_V=iq4_nl and IQ4_NL_KV_V2_V,
+        IQ4_PLANAR=iq4_nl and IQ4_NL_KV_PLANAR,
         num_warps=partial_warps,
         num_stages=1 if iq4_nl else 2,
         launch_pdl=use_pdl,
@@ -1186,6 +1224,9 @@ def warmup_qsa_sparse_paged_attention(
             if physical_indices
             else 0,
             IQ4_NL=is_iq4_nl,
+            IQ4_V2_K=is_iq4_nl and IQ4_NL_KV_V2_K,
+            IQ4_V2_V=is_iq4_nl and IQ4_NL_KV_V2_V,
+            IQ4_PLANAR=is_iq4_nl and IQ4_NL_KV_PLANAR,
             num_warps=warps,
             num_stages=1 if is_iq4_nl else 2,
             launch_pdl=use_pdl,

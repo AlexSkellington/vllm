@@ -9,9 +9,10 @@ from dataclasses import dataclass, replace
 from typing import ClassVar, cast
 
 import torch
-import vllm.envs as envs
 from torch import nn
 from transformers import Qwen4ExpTextConfig
+
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -55,6 +56,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.ops.iq4_nl_kv import store_iq4_nl_kv_pair
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -76,7 +78,7 @@ from .ops.qsa_flashinfer import (
     qsa_sparse_paged_prefill,
 )
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
-from .ops.qsa_iq4_nl import iq4_nl_split_workspace_bytes, qsa_store_iq4_nl_cache
+from .ops.qsa_iq4_nl import iq4_nl_split_workspace_bytes
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
@@ -499,8 +501,7 @@ class Qwen4ExpQSAImpl(
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
             return
         if self.is_iq4_nl:
-            qsa_store_iq4_nl_cache(key_cache, slot_mapping, key)
-            qsa_store_iq4_nl_cache(value_cache, slot_mapping, value)
+            store_iq4_nl_kv_pair(key_cache, value_cache, slot_mapping, key, value)
             return
         ops.reshape_and_cache_flash(
             key,
