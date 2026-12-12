@@ -2,6 +2,23 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 18:50 EST — upstream PRs to review (code-only, no GPU needed)
+
+Upstream main `5d8fb5b03` is 534 commits past our Qwen4 base (`51a53c21c`). Please check each against
+`alexct/qwen4-integer-duet`: does it apply cleanly, does it reach SM86, what does it change for us.
+
+- #59848 Qwen4Exp: pin the offloaded PLE table at its exact size (overlaps your UVA PLE path).
+- #72685 Read prompt embeddings from pinned host memory via UVA; #69406 platform-extensible UVA views (helpers your
+  PLE UVA code calls).
+- #73459 Qwen4Exp: NVFP4 KV cache on SM80/SM86 (we will compare it with qsa_iq4_nl in the KV revision).
+- #73057 CuTe-DSL skinny GEMM on SM80 + Qwen4-35B-A3B plans (does it run on SM86? what would it need?).
+- #72990 fuse dynamic per-token INT8 activation quant into add-RMSNorm (Qwen3.5) - we want this for the W8A8
+  non-expert phase (rule: never W8A16, at most W8A8) on Qwen4 and Qwen3.8.
+- #69180 GDN ReplaySSM spec decode for Qwen3.5/3.6 and #52962 INT8/FP8 SSM cache dtypes (Qwen3.6/3.8 on Ampere).
+
+Deliverable: a short table (PR, applies?, conflicts, SM86?, expected effect) and, where clean, a cherry-pick branch
+off `alexct/qwen4-integer-duet`; we gate them on the 3090s.
+
 ## 2026-12-12 18:45 EST — PLE Q8_0 UVA passes the AS1 decode gate
 
 With the `device="cpu"` fix (`d00354440`): KLD 0.04586 with UVA vs 0.04592 without (identical); vstress 400/400
