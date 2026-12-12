@@ -63,6 +63,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     h,
     h0,
     ht,
+    initial_state_indices,
+    initial_state_mask,
     cu_seqlens,
     chunk_offsets,
     checkpoint_state,
@@ -77,6 +79,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_G: tl.constexpr,
     USE_GK: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
+    INDEXED_INITIAL_STATE: tl.constexpr,
+    INITIAL_STATE_ROW_STRIDE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -120,7 +124,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_k = Hg * K
     stride_w = H * K
     if USE_INITIAL_STATE:
-        h0 = h0 + i_nh.to(tl.int64) * V * K
+        if INDEXED_INITIAL_STATE:
+            # h0 is the whole state cache; rows may be spaced by a larger
+            # hybrid page (INITIAL_STATE_ROW_STRIDE elements).
+            row = tl.load(initial_state_indices + i_n).to(tl.int64)
+            h0 = h0 + row * INITIAL_STATE_ROW_STRIDE + i_h * V * K
+        else:
+            h0 = h0 + i_nh.to(tl.int64) * V * K
     if STORE_FINAL_STATE:
         ht = ht + i_nh.to(tl.int64) * V * K
     if STORE_CHECKPOINT:
@@ -130,9 +140,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         i_c = tl.where((o_c > 0) & (o_c % BT == 0) & (o_c < T), o_c // BT, -1)
         checkpoint_state = checkpoint_state + i_nh.to(tl.int64) * V * K
 
-    # load initial state
+    # load initial state (read straight from the cache when indexed; rows of
+    # new sequences are masked to zero, as gather_initial_states does)
     o_v = i_v * BV + tl.arange(0, BV)
     m_v = o_v < V
+    m_v_initial = m_v
+    if INDEXED_INITIAL_STATE:
+        has_h0 = tl.load(initial_state_mask + i_n).to(tl.int32)
+        m_v_initial = m_v & ((o_v * 0 + has_h0) != 0)
     o_k1 = tl.arange(0, 64)
     m_k1 = o_k1 < K
     o_k2 = 64 + o_k1
@@ -143,19 +158,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     m_k4 = o_k4 < K
     if USE_INITIAL_STATE:
         p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
-        m_h0_1 = m_v[:, None] & m_k1[None, :]
+        m_h0_1 = m_v_initial[:, None] & m_k1[None, :]
         b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
         if K > 64:
             p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
-            m_h0_2 = m_v[:, None] & m_k2[None, :]
+            m_h0_2 = m_v_initial[:, None] & m_k2[None, :]
             b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
         if K > 128:
             p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
-            m_h0_3 = m_v[:, None] & m_k3[None, :]
+            m_h0_3 = m_v_initial[:, None] & m_k3[None, :]
             b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
         if K > 192:
             p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
-            m_h0_4 = m_v[:, None] & m_k4[None, :]
+            m_h0_4 = m_v_initial[:, None] & m_k4[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # main recurrence
@@ -328,6 +343,8 @@ def chunk_gated_delta_rule_fwd_h(
     use_exp2: bool = False,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    initial_state_indices: torch.Tensor | None = None,
+    initial_state_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the chunk-state recurrence.
 
@@ -337,6 +354,11 @@ def chunk_gated_delta_rule_fwd_h(
         checkpoint_offsets: `[N]` token offset into each sequence; `0` for
             none. Only multiples of `chunk_size` below the sequence length are
             stored, and other rows are left untouched.
+        initial_state_indices: Optional `[N]` row of `initial_state` (then the
+            whole state cache, `[num_rows, H, V, K]` with any row stride) that
+            holds sequence `n`'s state. Avoids gathering the rows first.
+        initial_state_mask: `[N]` bool, required with `initial_state_indices`;
+            False rows start from zeros.
 
     Returns:
         The per-chunk states, the new values if `save_new_value`, and the final
@@ -366,6 +388,14 @@ def chunk_gated_delta_rule_fwd_h(
 
     v_new = torch.empty_like(u) if save_new_value else None
 
+    indexed = initial_state_indices is not None
+    if indexed:
+        assert initial_state is not None and initial_state_mask is not None
+        assert initial_state.stride()[1:] == (V * K, K, 1), (
+            "indexed initial state needs dense [H, V, K] rows"
+        )
+        assert initial_state_indices.shape == (N,) == initial_state_mask.shape
+
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
@@ -379,6 +409,8 @@ def chunk_gated_delta_rule_fwd_h(
         h=h,
         h0=initial_state,
         ht=final_state,
+        initial_state_indices=initial_state_indices,
+        initial_state_mask=initial_state_mask,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
@@ -390,5 +422,7 @@ def chunk_gated_delta_rule_fwd_h(
         V=V,
         BT=BT,
         USE_EXP2=use_exp2,
+        INDEXED_INITIAL_STATE=indexed,
+        INITIAL_STATE_ROW_STRIDE=initial_state.stride(0) if indexed else 0,
     )
     return h, v_new, final_state

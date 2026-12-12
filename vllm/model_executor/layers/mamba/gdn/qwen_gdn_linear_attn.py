@@ -45,6 +45,9 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.gdn.lab_prefill_options import (
+    GDNPrefillOptions,
+)
 from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -92,7 +95,10 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_replayssm,
     fused_sigmoid_gating_delta_rule_update,
 )
-from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
+from vllm.third_party.flash_linear_attention.ops.chunk import (
+    indexed_chunk_gated_delta_rule,
+    l2norm_fwd,
+)
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
@@ -1042,6 +1048,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._checkpoint_exporter = MambaPrefillCheckpointExporter(
                 state_len=self.conv_kernel_size - 1
             )
+        self.lab_prefill_options = GDNPrefillOptions.from_env(self.gdn_prefill_backend)
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE and self.beta_scale == 1.0
         )
@@ -2622,6 +2629,36 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     attn_metadata.prefill_query_start_loc,
                 )
                 last_recurrent_state = pool
+            elif self._use_indexed_prefill(attn_metadata, ssm_state):
+                # Read h0 straight from the cache rows: no gather/zero-fill
+                # kernel and no [N, H, V, K] copy. Same chunked arithmetic.
+                prefill_out = None
+                if (
+                    spec_sequence_masks is None
+                    and core_attn_out.dtype == query_non_spec.dtype
+                    and core_attn_out.is_contiguous()
+                ):
+                    prefill_out = core_attn_out[
+                        num_decode_tokens:num_actual_tokens
+                    ].view(-1)
+                (
+                    core_attn_out_non_spec,
+                    last_recurrent_state,
+                ) = indexed_chunk_gated_delta_rule(
+                    q=query_non_spec,
+                    k=key_non_spec,
+                    v=value_non_spec,
+                    g=g_non_spec,
+                    beta=beta_non_spec,
+                    initial_state=ssm_state,
+                    initial_state_indices=prefill_state_indices,
+                    initial_state_mask=prefill_has_initial_state,
+                    cu_seqlens=attn_metadata.prefill_query_start_loc,
+                    chunk_indices=attn_metadata.chunk_indices,
+                    chunk_offsets=attn_metadata.chunk_offsets,
+                    core_attn_out=prefill_out,
+                )
+                prefill_in_place = prefill_out is not None
             else:
                 initial_state = gather_initial_states(
                     ssm_state, prefill_state_indices, prefill_has_initial_state
@@ -2705,6 +2742,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         elif not prefill_in_place:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+
+    def _use_indexed_prefill(self, attn_metadata, ssm_state: torch.Tensor) -> bool:
+        opts = self.lab_prefill_options
+        return (
+            opts.indexed_prefill
+            and attn_metadata.checkpoint is None
+            and attn_metadata.num_prefill_tokens <= opts.indexed_prefill_max_tokens
+            and ssm_state.dim() == 4
+            and ssm_state.stride()[1:]
+            == (ssm_state.size(-2) * ssm_state.size(-1), ssm_state.size(-1), 1)
+        )
 
     def _split_conv_output(
         self, conv_output: torch.Tensor
