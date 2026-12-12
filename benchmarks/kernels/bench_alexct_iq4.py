@@ -4,10 +4,10 @@
 
 import argparse
 import json
-import statistics
 from functools import partial
 
 import torch
+from bench_alexct_sm86 import timing
 from humming.forward import humming_forward
 from humming.schema.humming import HummingInputSchema, HummingWeightSchema
 from humming.transform import prepare_and_transform_humming_tensors
@@ -15,32 +15,7 @@ from humming.transform import prepare_and_transform_humming_tensors
 from vllm.utils import _lab_humming_cache
 
 
-def time_graphs(functions):
-    pool = torch.cuda.graph_pool_handle()
-    graphs = []
-    for function in functions:
-        function()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=pool):
-            for _ in range(16):
-                function()
-        graph.replay()
-        graphs.append(graph)
-    samples = [[] for _ in graphs]
-    start = torch.cuda.Event(enable_timing=True)
-    stop = torch.cuda.Event(enable_timing=True)
-    for repeat in range(10):
-        order = range(len(graphs))
-        for index in order if repeat % 2 == 0 else reversed(order):
-            start.record()
-            graphs[index].replay()
-            stop.record()
-            stop.synchronize()
-            samples[index].append(start.elapsed_time(stop) * 1000 / 16)
-    return [statistics.median(item) for item in samples]
-
-
-def run(n, k, rows):
+def run(n, k, rows, rotate_mb=48):
     _lab_humming_cache.install()
     torch.manual_seed(2026)
     dtype = torch.bfloat16
@@ -63,22 +38,28 @@ def run(n, k, rows):
         config, tensors = prepare_and_transform_humming_tensors(
             packed, n, k, schema, input_schema, torch_dtype=dtype, device="cuda:0"
         )
-        arms[name] = partial(
-            humming_forward,
-            config,
-            **tensors,
-            locks=torch.zeros(2048, dtype=torch.int32, device="cuda"),
-        )
+        locks = torch.zeros(2048, dtype=torch.int32, device="cuda")
+        weights = [v for v in tensors.values() if isinstance(v, torch.Tensor)]
+        size = sum(v.numel() * v.element_size() for v in weights)
+        copies = min(16, max(1, -(-rotate_mb * 2**20 // size)))
+        clones = [
+            {key: getattr(v, "clone", lambda v=v: v)() for key, v in tensors.items()}
+            for _ in range(copies - 1)
+        ]
+        arms[name] = [
+            partial(humming_forward, config, **c, locks=locks)
+            for c in [tensors, *clones]
+        ]
     for m in rows:
         x = torch.randn((m, k), device="cuda", dtype=dtype)
         output = torch.empty((m, n), device="cuda", dtype=dtype)
-        control = arms["bf16"](x).float()
-        calls = [partial(function, x, outputs=output) for function in arms.values()]
+        control = arms["bf16"][0](x).float()
+        calls = [[partial(f, x, outputs=output) for f in fs] for fs in arms.values()]
         errors = []
         for call in calls:
-            candidate = call().float()
+            candidate = call[0]().float()
             errors.append(((candidate - control).norm() / control.norm()).item())
-        for name, error, time in zip(arms, errors, time_graphs(calls), strict=True):
+        for name, error, time in zip(arms, errors, timing(calls), strict=True):
             print(
                 json.dumps(dict(n=n, k=k, m=m, mode=name, rms=error, us=time)),
                 flush=True,
@@ -89,6 +70,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=3072)
     parser.add_argument("--k", type=int, default=5120)
-    parser.add_argument("--rows", nargs="+", type=int, default=[1, 16, 512, 1600, 4096])
+    parser.add_argument(
+        "--rows", nargs="+", type=int, default=[1, 2, 4, 8, 16, 512, 1600, 4096]
+    )
+    parser.add_argument("--rotate-mb", type=int, default=48)
     args = parser.parse_args()
-    run(args.n, args.k, args.rows)
+    run(args.n, args.k, args.rows, args.rotate_mb)

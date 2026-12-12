@@ -34,14 +34,16 @@ def reference(config, x, weight, group_size, activation_bits):
 
 
 def timing(functions):
+    """Each entry is a list of calls on distinct weight copies; the graph
+    cycles through them so replays do not run from a hot L2."""
     graphs = []
     pool = torch.cuda.graph_pool_handle()
-    for function in functions:
-        function()
+    for calls in functions:
+        calls[0]()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=pool):
-            for _ in range(16):
-                function()
+            for i in range(16):
+                calls[i % len(calls)]()
         graph.replay()
         graphs.append(graph)
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
@@ -91,7 +93,17 @@ def schedules(base, m, n, k, activation_bits, multiprocessors):
             yield f"n{block_n}-wn{warp_n}-k{block_k}-stream{int(stream_k)}", tuning
 
 
-def run(n, k, m_values, activation_groups, modes, stock_only, compare_upstream, output):
+def run(
+    n,
+    k,
+    m_values,
+    activation_groups,
+    modes,
+    stock_only,
+    compare_upstream,
+    output,
+    rotate_mb=48,
+):
     _lab_humming_cache.install()
     assert torch.cuda.get_device_capability() == (8, 6)
     torch.set_float32_matmul_precision("highest")
@@ -137,12 +149,25 @@ def run(n, k, m_values, activation_groups, modes, stock_only, compare_upstream, 
                     layer_config.a_dtype.is_integer_type
                     and layer_config.b_dtype.is_integer_type
                 )
-            apply = partial(
-                humming_forward,
-                layer_config,
-                locks=torch.zeros(2048, dtype=torch.int32, device="cuda"),
-                **transformed,
+            locks = torch.zeros(2048, dtype=torch.int32, device="cuda")
+            weight_bytes = sum(
+                t.numel() * t.element_size()
+                for t in transformed.values()
+                if isinstance(t, torch.Tensor)
             )
+            copies = min(16, max(1, -(-rotate_mb * 2**20 // weight_bytes)))
+            applies = [
+                partial(humming_forward, layer_config, locks=locks, **tensors)
+                for tensors in [transformed]
+                + [
+                    {
+                        name: t.clone() if isinstance(t, torch.Tensor) else t
+                        for name, t in transformed.items()
+                    }
+                    for _ in range(copies - 1)
+                ]
+            ]
+            apply = applies[0]
             for m in m_values:
                 x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda")
                 rows = min(m, 16)
@@ -200,12 +225,15 @@ def run(n, k, m_values, activation_groups, modes, stock_only, compare_upstream, 
                             timed.append(
                                 (
                                     row,
-                                    partial(
-                                        apply,
-                                        x,
-                                        tuning_config=config,
-                                        outputs=output_buffer,
-                                    ),
+                                    [
+                                        partial(
+                                            a,
+                                            x,
+                                            tuning_config=config,
+                                            outputs=output_buffer,
+                                        )
+                                        for a in applies
+                                    ],
                                 )
                             )
                     except (AssertionError, RuntimeError, ValueError) as error:
@@ -216,20 +244,24 @@ def run(n, k, m_values, activation_groups, modes, stock_only, compare_upstream, 
                 for row in records:
                     print(json.dumps(row), file=output, flush=True)
                 del timed
-            del apply, transformed
+            del apply, applies, transformed
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=3072)
     parser.add_argument("--k", type=int, default=5120)
-    parser.add_argument("--rows", nargs="+", type=int, default=[1, 16, 512, 1600])
+    parser.add_argument(
+        "--rows", nargs="+", type=int, default=[1, 2, 4, 8, 16, 512, 1600]
+    )
     parser.add_argument("--groups", nargs="+", type=int, default=[128])
     parser.add_argument("--weights", nargs="+", type=int, default=[4, 5, 6, 8])
     parser.add_argument("--stock-only", action="store_true")
     parser.add_argument("--compare-upstream", action="store_true")
     parser.add_argument("--a16-control", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
+    # Weight bytes cycled per graph; 0 reuses one copy (the old, L2-hot timing).
+    parser.add_argument("--rotate-mb", type=int, default=48)
     args = parser.parse_args()
     requested_modes = [
         (b, a) for b in args.weights for a in ((4, 8) if b == 4 else (8,))
@@ -246,4 +278,5 @@ if __name__ == "__main__":
             args.stock_only,
             args.compare_upstream,
             stream,
+            args.rotate_mb,
         )
