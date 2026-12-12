@@ -116,6 +116,7 @@ from vllm.v1.attention.backends.gdn_attn import (
     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
     GDNAttentionMetadata,
 )
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
@@ -2657,6 +2658,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     chunk_indices=attn_metadata.chunk_indices,
                     chunk_offsets=attn_metadata.chunk_offsets,
                     core_attn_out=prefill_out,
+                    final_state_in_cache=self.lab_prefill_options.indexed_final_state,
+                    final_state_null_row=NULL_BLOCK_ID,
                 )
                 prefill_in_place = prefill_out is not None
             else:
@@ -2692,8 +2695,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
                 )
                 prefill_in_place = prefill_out is not None
-            # Init cache
-            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
+            # Init cache (the indexed kernel already wrote it when
+            # VLLM_GDN_INDEXED_FINAL_STATE=1)
+            if last_recurrent_state is not None:
+                scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
             if self.use_replayssm and self._plans_replayssm_decode:
                 # Cached decode appends to the ring that prefill leaves empty.
                 self._replayssm_ring_start.index_fill_(
