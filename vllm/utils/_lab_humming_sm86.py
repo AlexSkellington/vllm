@@ -4,6 +4,74 @@
 
 import dataclasses
 import functools
+import json
+import os
+
+# Alex_C.T (2026-12-12): opt-in table of tuned SM86 MoE (indexed) schedules,
+# written by benchmarks/kernels/bench_alexct_moe_sm86.py --write-table.
+# Unset = stock Humming picks.
+MOE_TABLE_ENV = "VLLM_ALEXCT_SM86_MOE_TABLE"
+_TUNING_KEYS = frozenset(
+    {
+        "block_shape",
+        "warp_shape",
+        "num_stages",
+        "num_ctas_per_sm",
+        "num_sms",
+        "use_stream_k",
+    }
+)
+
+
+def load_moe_table(path: str | None) -> list[dict]:
+    """Entries of a tuned MoE schedule table; [] when no path is given."""
+    if not path:
+        return []
+    with open(path) as stream:
+        table = json.load(stream)
+    if table.get("version") != 1:
+        raise ValueError(f"{path}: unsupported table version {table.get('version')}")
+    entries = []
+    for entry in table.get("entries", []):
+        override = {k: v for k, v in entry["override"].items() if k in _TUNING_KEYS}
+        for name in ("block_shape", "warp_shape"):
+            if name in override:
+                override[name] = tuple(override[name])
+        entries.append(
+            entry | {"override": override, "sm_count": table.get("sm_count")}
+        )
+    return entries
+
+
+def moe_table_key(layer_config, gemm_type) -> dict:
+    """Fields a table entry is matched on (strings so the JSON round-trips)."""
+    return {
+        "gemm_type": getattr(gemm_type, "value", str(gemm_type)),
+        "a_dtype": str(layer_config.a_dtype),
+        "b_dtype": str(layer_config.b_dtype),
+        "c_dtype": str(layer_config.c_dtype),
+        "shape_n": int(layer_config.shape_n),
+        "shape_k": int(layer_config.shape_k),
+        "num_experts": int(layer_config.num_experts),
+        "input_group": int(layer_config.input_scale_group_size),
+        "weight_group": int(layer_config.weight_scale_group_size),
+    }
+
+
+def lookup_moe_override(
+    entries: list[dict], key: dict, shape_m: int, sm_count: int
+) -> dict | None:
+    """The override of the first entry whose key fields equal `key` and whose
+    (min_shape_m, max_shape_m] range holds shape_m, on a device with the
+    entry's SM count."""
+    for entry in entries:
+        if entry.get("sm_count") not in (None, sm_count):
+            continue
+        if any(entry.get(name) != value for name, value in key.items()):
+            continue
+        if entry["min_shape_m"] < shape_m <= entry["max_shape_m"]:
+            return entry["override"]
+    return None
 
 
 def install() -> None:
@@ -17,6 +85,7 @@ def install() -> None:
 
     original_config = Sm86Heuristics.get_config.__func__
     original_compatible = schemas.is_humming_schema_compatible
+    moe_entries = load_moe_table(os.environ.get(MOE_TABLE_ENV))
 
     @functools.wraps(original_compatible)
     def compatible(input_schema, weight_schema, param_dtype=None):
@@ -61,6 +130,21 @@ def install() -> None:
             gemm_type,
             use_m_major_input_scale,
         )
+        if (
+            moe_entries
+            and cls.sm_version == 86
+            and gemm_type != GemmType.DENSE
+            and not use_batch_invariant
+            and not use_f16_accum
+        ):
+            override = lookup_moe_override(
+                moe_entries,
+                moe_table_key(layer_config, gemm_type),
+                shape_m,
+                current_device.sm_count,
+            )
+            if override is not None:
+                return config | override
         if (
             cls.sm_version != 86
             or gemm_type != GemmType.DENSE

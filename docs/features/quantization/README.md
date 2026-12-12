@@ -101,6 +101,13 @@ activation scales or `{"dtype":"int8","group_size":32}` for group scales.
 The model's parameter dtype determines the serving precision of the imported
 scales.
 
+The SM86 schedule overrides above cover dense projections. For routed MoE
+experts, `benchmarks/kernels/bench_alexct_moe_sm86.py` times candidate indexed
+MoE schedules at decode token counts and can write the winners to a JSON table.
+Set `VLLM_ALEXCT_SM86_MOE_TABLE=/path/to/table.json` to use it. Each entry
+applies only to its dtype pair, expert shape, scale groups, routed-row range and
+SM count. Without the variable, MoE layers keep the stock Humming schedules.
+
 `--kv-cache-dtype int8_per_token_head` and `--kv-cache-dtype int4_per_token_head`
 select the separate Triton attention kernels for integer KV storage. Compare
 these modes against the deployed attention backend at the same context length
