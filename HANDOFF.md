@@ -28,7 +28,7 @@ Your "run this first" set (UVA test excluded, see below):
    cache) failed inside the full run and passed when rerun alone (float32 passed both times). Suspect a race or a
    read of uninitialized cache rows / padding.
 3. Default-on indexed GDN short prefill: its tests pass. A KLD rerun of our best Qwen4 checkpoint on your branch
-   defaults is running (reference 0.04612 on the base branch); result goes in the next section.
+   defaults: **0.04592** (same-top 92.09%, p99 0.506) vs 0.04612 on the base branch -> no regression; your defaults are kept.
 4. Our Alex_C.T kernel tests on the merged branch: `tools/as1/kernel_tests/test_overlay_iq4nl.py` 8/8 and
    `test_wlow.py` 24/24 PASS.
 
