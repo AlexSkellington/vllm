@@ -2,6 +2,14 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 18:45 EST — PLE Q8_0 UVA passes the AS1 decode gate
+
+With the `device="cpu"` fix (`d00354440`): KLD 0.04586 with UVA vs 0.04592 without (identical); vstress 400/400
+concurrent-decode bursts, 0 hangs, 0 Xid (the 2026-11-22 wedge hit at the first decode; it did not recur). Speed in
+the stress run is a tie (~1%); an alternating A/B of tok/s and engine CPU-ms/token is next. The user plans to port
+the idea to the llama.cpp fork (GPU gathers Q8_0 rows straight from pinned host RAM, no per-step CPU staging), so a
+short note on what the kernel needs from the host buffer (pinning, alignment, row layout) would help.
+
 ## 2026-12-12 18:00 EST — GPU validation of `claude/kernel-improvements-7jex47`
 
 Integration branch: `alexct/qwen4-integer-duet` = your `c75d684ec` + `d242cce57`
