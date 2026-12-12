@@ -13,6 +13,7 @@ on an aux stream next to the router.
 
 from collections.abc import Iterable
 
+import os
 import torch
 from torch import nn
 
@@ -352,8 +353,14 @@ class Qwen4ExpMegaMoeBlock(nn.Module):
             )
         self.n_local_physical_experts = self.n_physical_experts // ep_group.world_size
 
+        # Alex_C.T (2026-12-12): ALEXCT_QWEN4_ROUTER_FP32=1 keeps the router weights in FP32 and computes the
+        # router logits in FP32 (llama.cpp reference recipe "rf32": router F32), so near-tied experts are
+        # ranked like the BF16 reference. Off by default; ~2 MB per layer.
         self.gate = GateLinear(
-            config.hidden_size, config.num_experts, prefix=f"{prefix}.gate"
+            config.hidden_size,
+            config.num_experts,
+            force_fp32_compute=os.environ.get("ALEXCT_QWEN4_ROUTER_FP32", "0") == "1",
+            prefix=f"{prefix}.gate",
         )
         self.shared_expert_gate = ReplicatedLinear(
             config.hidden_size,
