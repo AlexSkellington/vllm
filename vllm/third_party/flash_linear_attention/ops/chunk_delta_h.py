@@ -28,6 +28,60 @@ else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
 
 
+def _fwd_h_configs() -> list:
+    """Autotune space for the fwd_h kernel.
+
+    Lab switches (model agnostic, keyed only on the kernel's own shape):
+    - VLLM_FLA_FWD_H_CONFIG="BV,num_warps,num_stages" pins one config. The
+      tuner otherwise picks from the T=64 warmup and reuses that pick for
+      4K-token chunks (key has no T), so a config measured at the real chunk
+      length is the reliable fix. Example for SM86: "16,4,2".
+    - VLLM_FLA_FWD_H_TUNE=extended adds BV=16 and 8 warps (BV=16 fills all
+      SMs for single-sequence prefill: 105 regs, 0 spills on sm_86) and drops
+      configs that spill (BV=64 at 2 warps) or exceed the per-block shared
+      memory of GPUs with <=100 KB (num_stages=4 needs 115-132 KB).
+    Default: the stock list.
+    """
+    import os
+
+    pinned = os.environ.get("VLLM_FLA_FWD_H_CONFIG")
+    if pinned:
+        bv, warps, stages = (int(x) for x in pinned.split(","))
+        return [triton.Config({"BV": bv}, num_warps=warps, num_stages=stages)]
+    if os.environ.get("VLLM_FLA_FWD_H_TUNE", "").lower() == "extended":
+        return [
+            triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+            for num_warps in [2, 4, 8]
+            for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+            for BV in [16, 32, 64]
+            if not (BV == 64 and num_warps == 2)
+        ]
+    return [
+        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [2, 4]
+        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+        for BV in [32, 64]
+    ]
+
+
+def _prune_fwd_h_configs(configs, named_args, **kwargs):
+    import os
+
+    if os.environ.get("VLLM_FLA_FWD_H_TUNE", "").lower() != "extended":
+        return configs
+    try:
+        from triton.runtime import driver
+
+        dev = driver.active.get_current_device()
+        smem = driver.active.utils.get_device_properties(dev)["max_shared_mem"]
+    except Exception:
+        return configs
+    if smem > 102400:
+        return configs
+    kept = [c for c in configs if c.num_stages < 4]
+    return kept or configs
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -40,13 +94,9 @@ else:
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
-        for BV in [32, 64]
-    ],
+    configs=_fwd_h_configs(),
     key=["H", "K", "V", "BT"],
+    prune_configs_by={"early_config_prune": _prune_fwd_h_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(
