@@ -35,6 +35,8 @@ def chunk_gated_delta_rule_fwd(
     core_attn_out: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    initial_state_indices: torch.Tensor | None = None,
+    initial_state_mask: torch.Tensor | None = None,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -72,6 +74,8 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        initial_state_indices=initial_state_indices,
+        initial_state_mask=initial_state_mask,
     )
     o = chunk_fwd_o(
         q=q,
@@ -279,3 +283,48 @@ def chunk_gated_delta_rule(
         checkpoint_offsets,
     )
     return o, final_state
+
+
+@torch.compiler.disable
+def indexed_chunk_gated_delta_rule(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    initial_state_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    core_attn_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked gated delta rule that reads each sequence's initial state
+    straight from the state cache (`initial_state[initial_state_indices[n]]`,
+    zeros where `initial_state_mask[n]` is False) instead of gathering it.
+
+    Same arithmetic as `chunk_gated_delta_rule` with a gathered initial state.
+    Inference only, no l2norm in kernel. Returns the output and the fp32 final
+    state `[N, H, V, K]`.
+    """
+    # The cache's rows may be spaced by a larger hybrid KV page. Call the
+    # forward directly: input_guard would make the whole cache contiguous.
+    _, out, _, final_state, *_ = chunk_gated_delta_rule_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=k.shape[-1] ** -0.5,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        core_attn_out=core_attn_out,
+        initial_state_indices=initial_state_indices.contiguous(),
+        initial_state_mask=initial_state_mask.contiguous(),
+    )
+    assert final_state is not None
+    return out, final_state
