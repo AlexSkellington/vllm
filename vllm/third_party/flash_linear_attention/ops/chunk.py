@@ -37,6 +37,8 @@ def chunk_gated_delta_rule_fwd(
     checkpoint_offsets: torch.Tensor | None = None,
     initial_state_indices: torch.Tensor | None = None,
     initial_state_mask: torch.Tensor | None = None,
+    final_state_in_cache: bool = False,
+    final_state_null_row: int = -1,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -76,6 +78,8 @@ def chunk_gated_delta_rule_fwd(
         checkpoint_offsets=checkpoint_offsets,
         initial_state_indices=initial_state_indices,
         initial_state_mask=initial_state_mask,
+        final_state_in_cache=final_state_in_cache,
+        final_state_null_row=final_state_null_row,
     )
     o = chunk_fwd_o(
         q=q,
@@ -299,14 +303,18 @@ def indexed_chunk_gated_delta_rule(
     chunk_indices: torch.Tensor | None,
     chunk_offsets: torch.Tensor | None,
     core_attn_out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    final_state_in_cache: bool = False,
+    final_state_null_row: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Chunked gated delta rule that reads each sequence's initial state
     straight from the state cache (`initial_state[initial_state_indices[n]]`,
     zeros where `initial_state_mask[n]` is False) instead of gathering it.
 
     Same arithmetic as `chunk_gated_delta_rule` with a gathered initial state.
     Inference only, no l2norm in kernel. Returns the output and the fp32 final
-    state `[N, H, V, K]`.
+    state `[N, H, V, K]`, or None with `final_state_in_cache`, where the final
+    states are written straight back into their cache rows (cast to the cache
+    dtype; `final_state_null_row` is skipped), replacing a scatter.
     """
     # The cache's rows may be spaced by a larger hybrid KV page. Call the
     # forward directly: input_guard would make the whole cache contiguous.
@@ -325,6 +333,8 @@ def indexed_chunk_gated_delta_rule(
         core_attn_out=core_attn_out,
         initial_state_indices=initial_state_indices.contiguous(),
         initial_state_mask=initial_state_mask.contiguous(),
+        final_state_in_cache=final_state_in_cache,
+        final_state_null_row=final_state_null_row,
     )
-    assert final_state is not None
+    assert final_state_in_cache or final_state is not None
     return out, final_state

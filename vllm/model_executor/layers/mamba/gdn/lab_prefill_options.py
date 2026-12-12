@@ -10,7 +10,11 @@ Model agnostic: every GDN layer built on `QwenGatedDeltaNetAttention`
   gathering it first. `auto` (default) = on for SM86, the behaviour already
   running on alexct/qwen4-sm86; `1` = on for any CUDA GPU; `0` = off.
 - `VLLM_GDN_INDEXED_PREFILL_MAX_TOKENS`: largest prefill batch (tokens) that
-  takes the indexed path. Default 64, as on qwen4-sm86.
+  takes the indexed path. Default 64, as on qwen4-sm86. Raising it extends the
+  saving to longer prefills (the indexed load costs the same at any length).
+- `VLLM_GDN_INDEXED_FINAL_STATE=1`: on the indexed path, write each final
+  state straight back into its cache row from the chunk kernel instead of
+  returning it and running scatter_states. Default off.
 """
 
 import os
@@ -27,10 +31,15 @@ def _env(name: str, *aliases: str, default: str) -> str:
     return default
 
 
+def _flag(name: str) -> bool:
+    return _env(name, default="0") in ("1", "true", "on")
+
+
 @dataclass(frozen=True)
 class GDNPrefillOptions:
     indexed_prefill: bool
     indexed_prefill_max_tokens: int
+    indexed_final_state: bool
 
     @classmethod
     def from_env(cls, prefill_backend: str) -> "GDNPrefillOptions":
@@ -52,4 +61,5 @@ class GDNPrefillOptions:
         return cls(
             indexed_prefill=indexed,
             indexed_prefill_max_tokens=max_tokens,
+            indexed_final_state=indexed and _flag("VLLM_GDN_INDEXED_FINAL_STATE"),
         )

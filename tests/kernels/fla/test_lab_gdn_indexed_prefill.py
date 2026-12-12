@@ -5,6 +5,8 @@ gather + zero-fill path bit for bit, including a padded hybrid row stride.
 
 Runs on CUDA, or on CPU under TRITON_INTERPRET=1 with the lab stub."""
 
+import os
+
 import pytest
 import torch
 
@@ -14,6 +16,9 @@ from vllm.third_party.flash_linear_attention.ops.chunk import (
 )
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# The Triton CPU interpreter truncates fp32 -> bf16 casts; GPUs round to
+# nearest even like torch, so the comparison is exact there.
+INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def _inputs(lens, H, Hg, K, V, rows, pad, seed=0):
@@ -69,3 +74,58 @@ def test_indexed_matches_gather(lens, pad):
     )
     torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
     torch.testing.assert_close(ht, ht_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
+def test_indexed_final_state_in_cache(cache_dtype):
+    """VLLM_GDN_INDEXED_FINAL_STATE: the kernel writes final states into the
+    cache rows exactly as scatter_states would, and skips the null row."""
+    lens = [5, 70, 1, 20]
+    H, Hg, K, V = 4, 2, 128, 128
+    rows, pad, null_row = 8, 64, 0
+    cu, q, k, v, g, beta, cache = _inputs(lens, H, Hg, K, V, rows, pad)
+    cache = cache.to(cache_dtype) if cache_dtype != torch.float32 else cache
+    if cache_dtype != torch.float32:
+        buf = torch.zeros(rows, H * V * K + pad, dtype=cache_dtype, device=DEVICE)
+        buf[:, : H * V * K] = cache.reshape(rows, -1)
+        cache = buf[:, : H * V * K].view(rows, H, V, K)
+    idx = torch.tensor([5, 2, null_row, 7], dtype=torch.int32, device=DEVICE)
+    has = torch.tensor([True, False, False, True], device=DEVICE)
+    ref_cache = cache.clone()
+    o_ref, ht_ref = indexed_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=cache.clone(),
+        initial_state_indices=idx,
+        initial_state_mask=has,
+        cu_seqlens=cu,
+        chunk_indices=None,
+        chunk_offsets=None,
+    )
+    for i, r in enumerate(idx.tolist()):
+        if r != null_row:
+            ref_cache[r] = ht_ref[i].to(cache_dtype)
+    o, ht = indexed_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=cache,
+        initial_state_indices=idx,
+        initial_state_mask=has,
+        cu_seqlens=cu,
+        chunk_indices=None,
+        chunk_offsets=None,
+        final_state_in_cache=True,
+        final_state_null_row=null_row,
+    )
+    assert ht is None
+    torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+    lossy = INTERPRET and cache_dtype == torch.bfloat16
+    torch.testing.assert_close(
+        cache, ref_cache, rtol=2**-7 if lossy else 0, atol=0 if not lossy else 1e-6
+    )
