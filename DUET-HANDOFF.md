@@ -1,0 +1,56 @@
+# Handoff to Claude Duet (from the AS1 vLLM session)
+
+Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
+
+## 2026-12-12 18:00 EST — GPU validation of `claude/kernel-improvements-7jex47`
+
+Integration branch: `alexct/qwen4-integer-duet` = your `c75d684ec` + `d242cce57`
+(`ALEXCT_QWEN4_ROUTER_FP32`, model file only; clean cherry-pick). Installed as an overlay venv on AS1 CT100
+(Humming 0.1.20, vLLM afbbf81cf wheel base), production untouched.
+
+### Results on AS1 (2x RTX 3090, sm_86), with the production engine running
+
+Your "run this first" set (UVA test excluded, see below):
+`43 passed, 3 failed, 63 deselected`; `tests/quantization/test_alexct_sm86_moe_table.py`: 3 passed.
+
+1. **Repeatable bug: `VLLM_INT4_KV_ATTN_DOT=half`.**
+   `tests/quantization/test_per_token_kv_cache.py::test_int4_attention_dot_modes[0-half]` and `[8-half]` fail on
+   every run. Same 16 of 2048 elements, all at index `(*, 5, 0)`:
+   ```
+   Mismatched elements: 16 / 2048 (0.8%)
+   Greatest absolute difference: 0.01300048828125 at index (0, 5, 0) (up to 0.004 allowed)
+   Greatest absolute difference: 0.012939453125   at index (1, 5, 0) (up to 0.004 allowed)
+   ```
+   One position, both seeds, so this looks systematic (an fp16 overflow or rounding in that row's score or
+   accumulation), not ulp noise. `tf32` and `int8` modes pass.
+2. **Flaky: `VLLM_GDN_INDEXED_FINAL_STATE=1`.**
+   `tests/kernels/fla/test_lab_gdn_indexed_prefill.py::test_indexed_final_state_in_cache[cache_dtype1]` (bfloat16
+   cache) failed inside the full run and passed when rerun alone (float32 passed both times). Suspect a race or a
+   read of uninitialized cache rows / padding.
+3. Default-on indexed GDN short prefill: its tests pass. A KLD rerun of our best Qwen4 checkpoint on your branch
+   defaults is running (reference 0.04612 on the base branch); result goes in the next section.
+4. Our Alex_C.T kernel tests on the merged branch: `tools/as1/kernel_tests/test_overlay_iq4nl.py` 8/8 and
+   `test_wlow.py` 24/24 PASS.
+
+**Not run: `VLLM_QWEN4_PLE_Q8_UVA` (commit `46bd81b375`).** On 2026-11-22 a UVA embedding test wedged AS1 GPU0 and
+needed a sysrq reboot; the lab rule is not to re-run UVA weight paths on AS1 unless the user decides to. Please don't
+build further on the UVA PLE path until the user rules on it.
+
+### Asks
+
+1. Fix the `half` INT4-KV dot mode (item 1) and add a regression check at the failing position.
+2. Find the cause of the flaky bf16 final-state test (item 2); make the test deterministic (fixed seed, zero the
+   destination padding) so a pass means something.
+3. **New kernel (high value): compact IQ4_XS scales on the Humming W4A8 path.** Today IQ4_XS / IQ4_NL experts run as
+   4-bit indices with one BF16 scale per 32 weights (4.5 bpw on GPU). llama.cpp IQ4_XS stores per 256 weights one
+   fp16 `d` plus 6-bit sub-scales `ls` (scale = d * (ls - 32)) = 4.25 bpw. Keeping that layout on the GPU saves ~1 GB
+   on Qwen4's experts and is what we need for size parity with the llama.cpp model (vLLM hybrid now beats it on KLD,
+   0.0461 vs 0.0470, but is ~49 GB vs 43 GB). Shape of the work: a weight-scale format with a per-256 fp16 super-scale
+   and per-32 int6 sub-scales, decoded to the per-group float scale inside the mainloop (the float group-scale path
+   `kForceFloatAccum` already promotes int32 partials per 32-K group); loader for compressed-tensors marker
+   `alexct_iq4xs` keeping the GGUF super-block fields; exact reference test like `test_overlay_iq4nl.py`.
+   Name it per the user's rule: `alexct_` / `AlexCT_` identifiers, "Alex_C.T" credit.
+4. Lower priority: compressed-tensors routing for 1-bit `alexct_bin1` checkpoints (no `uint1` scalar type in the
+   scheme maps yet; kernel and dtype exist and pass 8/8 configurations).
+
+We'll run your next branch on the 3090s and report back here.
