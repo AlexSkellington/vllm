@@ -23,6 +23,7 @@ public:
   static constexpr uint32_t kNumBits = kNumBits_;
   static constexpr uint32_t kId = get_dtype_id(1, kIsSigned, kNumBits_, 0, 0);
   static constexpr bool kIsLut = false;  // lab: codebook types override this
+  static constexpr bool kIsSignBinary = false;  // Alex_C.T: 1-bit +-1 types override this
 };
 
 template <uint32_t kNumBits_, uint32_t kExponentBits_, uint32_t kMantissaBits_>
@@ -39,6 +40,7 @@ public:
   static constexpr uint32_t kMantissaBits = kMantissaBits_;
   static constexpr uint32_t kId = get_dtype_id(2, kIsSigned, kNumBits_, kExponentBits, kMantissaBits);
   static constexpr bool kIsLut = false;
+  static constexpr bool kIsSignBinary = false;
 };
 
 using UInt1 = IntegerType<false, 1>;
@@ -95,4 +97,11 @@ public:
   static constexpr uint32_t kId = get_dtype_id(3, false, 4, 0, 8);
   static constexpr bool kIsLut = true;
   static constexpr uint32_t kLutId = 2;
+};
+
+// Alex_C.T (AS1 2026-12-12): 1-bit sign-binary weight, UInt1 layout; bit b -> level 2b - 1 (-1, +1), weight = level * scale.
+class AlexCT_Bin1Type : public IntegerType<false, 1> {
+public:
+  static constexpr uint32_t kId = get_dtype_id(3, false, 1, 0, 1);
+  static constexpr bool kIsSignBinary = true;
 };
