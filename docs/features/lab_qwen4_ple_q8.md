@@ -29,3 +29,15 @@ A worker restart is required to replace its table.
 Before deployment, verify each rank's resident table and VRAM from a live
 GPU run. Compare logits, long-context retrieval, structured output, tool
 calling, and prefill and decode against the BF16 reference.
+
+## GPU lookup through UVA (opt-in)
+
+Set `VLLM_QWEN4_PLE_Q8_UVA=1` with the sidecar to pin the rank-owned Q8_0 rows
+and decode the requested rows on the GPU through UVA, on the same side-stream
+prefetch path that the BF16 CPU-offload table uses. This removes the per-step
+device synchronization and CPU dequantization of the host-staged path, and
+cuts the bytes read over PCIe from 256 to 136 per row. It needs the same
+10.9 GB of host RAM per rank, but pinned. Without the variable, or without
+UVA, the host-staged path is used as before.
+
+    pytest -q tests/models/qwen4_exp/test_ple_q8_uva.py
