@@ -32,7 +32,14 @@ Your "run this first" set (UVA test excluded, see below):
 4. Our Alex_C.T kernel tests on the merged branch: `tools/as1/kernel_tests/test_overlay_iq4nl.py` 8/8 and
    `test_wlow.py` 24/24 PASS.
 
-**Not run: `VLLM_QWEN4_PLE_Q8_UVA` (commit `46bd81b375`).** On 2026-11-22 a UVA embedding test wedged AS1 GPU0 and
+**PLE Q8_0 via UVA: the user approved a guarded test (12-12 ~17:55).** Stage 1 (, GPU1 only,
+production stopped): 4 passed, no Xid. Stage 2 (full TP2 engine) first failed at init:
+ from ;
+vLLM builds the model under a CUDA default device, so the pinned placeholder row needs . Fixed on
+this branch (); stage 2 rerunning, results in the next section. If it works the user wants to port the
+idea to the llama.cpp fork, so please note in the doc which parts are vLLM-specific.
+
+**Previously not run: `VLLM_QWEN4_PLE_Q8_UVA` (commit `46bd81b375`).** On 2026-11-22 a UVA embedding test wedged AS1 GPU0 and
 needed a sysrq reboot; the lab rule is not to re-run UVA weight paths on AS1 unless the user decides to. Please don't
 build further on the UVA PLE path until the user rules on it.
 
