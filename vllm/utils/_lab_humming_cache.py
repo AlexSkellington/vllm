@@ -63,6 +63,29 @@ def _register_codebook_dtypes() -> None:
         cls.from_str = classmethod(from_str)
 
 
+def _force_float_scales_for_codebooks() -> None:
+    """Alex_C.T (2026-12-12, Humming 0.1.20): LayerConfig defaults INT8/INT4-activation group-scale layers to
+    use_int_weight_scale (int16 scales vs layer max / 1024, int32 accumulation) - sized for |w| <= 8. Codebook levels
+    reach 127, so iq4nl / iq4nl7 layers keep float group scales (per-group int32 -> float promotion)."""
+    try:
+        from humming.config import config as hcfg
+    except Exception:
+        return
+    cls = hcfg.LayerConfig
+    if getattr(cls, "_alexct_codebook_scales", False) or "use_int_weight_scale" not in {
+            f.name for f in dataclasses.fields(cls)}:
+        return
+    orig = cls.__post_init__
+
+    def __post_init__(self, _orig=orig):
+        if str(self.b_dtype).lower() in ("iq4nl", "iq4nl7") and self.use_int_weight_scale is None:
+            self.use_int_weight_scale = False
+        _orig(self)
+
+    cls.__post_init__ = __post_init__
+    cls._alexct_codebook_scales = True
+
+
 def install() -> None:
     global _installed
     if _installed:
@@ -78,6 +101,7 @@ def install() -> None:
     if has_lab:
         comp.include_dirs = staticmethod(lambda: [LAB_INC, inc])
         _register_codebook_dtypes()
+        _force_float_scales_for_codebooks()
         from vllm.utils import _lab_humming_sm86
 
         _lab_humming_sm86.install()

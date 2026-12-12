@@ -1748,13 +1748,17 @@ def convert_to_wna16_moe_kernel_format(
                 weight_schema=_WNA16FormatHummingWeightSchema(quant_config),
             )
         else:
-            book = {"lab_iq4nl": "iq4nl", "lab_iq4nl7": "iq4nl7"}.get(getattr(quant_config, "observer", None))
+            from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+                _LAB_CODEBOOKS,
+            )
+
+            book = _LAB_CODEBOOKS.get(getattr(quant_config, "observer", None))
             if book is None:
                 convert_to_humming_moe_kernel_format(
                     layer, quant_config=_humming_wna16_weight_schema(quant_config)
                 )
             else:  # lab (AS1 2026-11-22): codebook experts
-                from vllm.utils.humming import BaseWeightSchema, HummingInputSchema, dtypes
+                from vllm.utils.humming import BaseWeightSchema, dtypes
 
                 inner = BaseWeightSchema.from_config(_humming_wna16_weight_schema(quant_config))
 
@@ -1764,8 +1768,10 @@ def convert_to_wna16_moe_kernel_format(
                         schema.b_dtype = dtypes.DataType.from_str(book)
                         return schema, tensors
 
+                # Alex_C.T (2026-12-12): activations follow VLLM_HUMMING_INPUT_QUANT_CONFIG
+                # (int8 -> W4A8 on INT8 MMA); the 2026-11-22 version forced A16 here.
                 convert_to_humming_moe_kernel_format(
-                    layer, weight_schema=_CodebookSchema(), input_schema=HummingInputSchema()
+                    layer, quant_config={}, weight_schema=_CodebookSchema()
                 )
         return None
 

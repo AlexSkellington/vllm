@@ -161,8 +161,27 @@ CUDA_INLINE void lutnl_dequant_x8(uint32_t q, uint32_t *res) {
   res[3] = __byte_perm(a23, b23, 0x7632u);  // {v3, v7}
 }
 
+
+// Alex_C.T (AS1 2026-12-12): IQ4_NL index word (8 x 4 bit) -> int8 levels for INT8 MMA, 8 weights per call.
+// res[0] = levels of nibbles {0,2,4,6}, res[1] = {1,3,5,7}: the lane order dequant_b1248 gives UInt4 -> Int8.
+// llama.cpp get_int_from_table_16 pattern: 6 byte_perm for 8 values + 2 to interleave (vs 3 per 4 + nibble gather).
+CUDA_INLINE void alexct_iq4nl_to_i8_x8(uint32_t q, uint32_t *res) {
+  constexpr uint32_t T0 = 0xBFAD9881u, T1 = 0xF6EADDCFu, T2 = 0x26190D01u, T3 = 0x71594535u;  // kvalues_iq4nl
+  const uint32_t ql = q & 0x77777777u;
+  const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+  const uint32_t t0 = __byte_perm(__byte_perm(T0, T1, ql), __byte_perm(T2, T3, ql), sel);
+  const uint32_t t1 = __byte_perm(__byte_perm(T0, T1, ql >> 16), __byte_perm(T2, T3, ql >> 16), sel >> 16);
+  res[0] = __byte_perm(t0, t1, 0x6420u);
+  res[1] = __byte_perm(t0, t1, 0x7531u);
+}
+
 template <class SourceType, class TargetType, bool kHasZeroPoint = false, bool kIsFpZeroPoint = false, uint32_t kNumWarpShapeNSplits = 1>
 CUDA_INLINE void dequant(const uint32_t *qb, uint32_t *res, uint32_t j, uint32_t *zp_vals = nullptr) {
+  if constexpr (SourceType::kIsLut && std::is_same<TargetType, Int8>::value) {
+    static_assert(SourceType::kBits == 4 && SourceType::kLutId == 2 && !kHasZeroPoint);
+    alexct_iq4nl_to_i8_x8(qb[j * 2], res);      // Alex_C.T fused W4A8 codebook lookup
+    alexct_iq4nl_to_i8_x8(qb[j * 2 + 1], res + 2);
+  } else
   if constexpr (SourceType::kIsLut && TargetType::kBits == 16) {
     static_assert(SourceType::kBits == 4 && TargetType::kBits == 16 && !kHasZeroPoint);
     if constexpr (SourceType::kLutId == 2) lutnl_dequant_x8<TargetType>(qb[j], res);
