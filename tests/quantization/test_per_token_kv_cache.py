@@ -802,15 +802,15 @@ def test_triton_unified_attention_per_token_head_scale(
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
 
 
-@pytest.mark.parametrize("dot", ["half", "int8"])
-@pytest.mark.parametrize("seq_threshold_3D", [0, 8])
-def test_int4_attention_dot_modes(dot, seq_threshold_3D, monkeypatch):
-    """VLLM_INT4_KV_ATTN_DOT variants against the TF32 kernel, 2D and 3D."""
+def _int4_dot_mode_outputs(modes, seq_threshold_3D, monkeypatch):
+    """Run the INT4 end-to-end test once per VLLM_INT4_KV_ATTN_DOT mode and
+    return {mode: (int4 output, bf16 reference output)}."""
     from vllm.v1.attention.ops import int4_per_token_head as int4
     from vllm.v1.attention.ops import triton_unified_attention as ua
 
-    outs = {}
+    outs: dict[str, list[torch.Tensor]] = {}
     run = ua.unified_attention
+    current = []
 
     def capture(**kw):
         if seq_threshold_3D:
@@ -823,13 +823,41 @@ def test_int4_attention_dot_modes(dot, seq_threshold_3D, monkeypatch):
                 softmax_segm_expsum=torch.empty(8, heads, segs),
             )
         run(**kw)
-        outs.setdefault(int4.INT4_KV_ATTN_DOT, kw["out"].clone())
+        # First call is the INT4 kernel, second the bf16 reference.
+        outs.setdefault(current[0], []).append(kw["out"].clone())
 
     monkeypatch.setattr(ua, "unified_attention", capture)
-    for mode in ("tf32", dot):
+    for mode in modes:
+        current[:] = [mode]
         monkeypatch.setattr(int4, "INT4_KV_ATTN_DOT", int4._DOT_MODES[mode])
         test_triton_unified_attention_per_token_head_scale(
             INT4_CONFIG, [(1, 128), (1, 64)], (8, 2), 128, 16, False
         )
-    ref, out = outs[0], outs[int4._DOT_MODES[dot]]
+    return {m: (o[0], o[1]) for m, o in outs.items()}
+
+
+@pytest.mark.parametrize("dot", ["half", "int8"])
+@pytest.mark.parametrize("seq_threshold_3D", [0, 8])
+def test_int4_attention_dot_modes(dot, seq_threshold_3D, monkeypatch):
+    """VLLM_INT4_KV_ATTN_DOT variants against the TF32 kernel, 2D and 3D."""
+    outs = _int4_dot_mode_outputs(("tf32", dot), seq_threshold_3D, monkeypatch)
+    ref, out = outs["tf32"][0], outs[dot][0]
     torch.testing.assert_close(out, ref, atol=0.004 if dot == "half" else 0.02, rtol=0)
+
+
+@pytest.mark.parametrize("seq_threshold_3D", [0, 8])
+def test_int4_attention_no_dim0_bias(seq_threshold_3D, monkeypatch):
+    """Regression (AS1 2026-12-12): the inverse RHT folds any per-row constant
+    error of the RHT-domain accumulator into output dim 0. The old V
+    zero-point correction (sum(P * zp) after a TF32 dot that truncates P) left
+    ~0.01 there on every head, so ``half`` failed against ``tf32`` at
+    (*, h, 0). Every mode must match the bf16 reference at dim 0 as well as it
+    does on the other dims, with no signed bias."""
+    outs = _int4_dot_mode_outputs(
+        ("tf32", "half", "int8"), seq_threshold_3D, monkeypatch
+    )
+    for mode, (out, ref) in outs.items():
+        err = out.float() - ref.float()
+        dim0, rest = err[..., 0], err[..., 1:]
+        assert dim0.mean().abs() < 0.003, (mode, dim0)
+        assert dim0.abs().max() <= max(4 * rest.abs().max(), 0.004), (mode, dim0)
