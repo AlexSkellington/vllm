@@ -1,0 +1,60 @@
+From fdf3554ef8a8501d40bb072218600a8d1e36f176 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 13 Dec 2026 03:20:44 +0000
+Subject: [PATCH] lab: IPC all-gather waits with an acquire load, not a remote
+ atomic
+
+The wait kernel polled the peer's flag with atomic_add(0) on memory that
+lives on the other GPU. PCIe P2P between GeForce cards reports no native
+atomics, so that read-modify-write is not atomic and can store the value
+it read back over the peer's newer publish. The flag then never reaches
+the waited sequence number and both ranks spin: a hang that needs a rare
+race, i.e. many bursts. Poll with ld.acquire.sys instead, like vLLM's
+custom all-reduce does for its peer flags.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../device_communicators/lab_ipc_allgather.py | 22 +++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/distributed/device_communicators/lab_ipc_allgather.py b/vllm/distributed/device_communicators/lab_ipc_allgather.py
+index 5e4caa64d3..f6c01a51e9 100644
+--- a/vllm/distributed/device_communicators/lab_ipc_allgather.py
++++ b/vllm/distributed/device_communicators/lab_ipc_allgather.py
+@@ -48,13 +48,31 @@ def _publish_kernel(flag_ptr, seq):
+     tl.atomic_xchg(flag_ptr, seq, sem="release", scope="sys")
+ 
+ 
++@triton.jit
++def _load_acquire_sys(flag_ptr):
++    return tl.inline_asm_elementwise(
++        "ld.acquire.sys.global.u64 $0, [$1];",
++        "=l,l",
++        [flag_ptr],
++        dtype=tl.uint64,
++        is_pure=False,
++        pack=1,
++    )
++
++
+ @triton.jit
+ def _wait_kernel(flag_ptr, seq):
+     # Device-side barrier: unbounded by design, like a NCCL collective. Both
+     # ranks issue the same sequence of collectives in lockstep; a desync here
+     # means the engine is already broken.
+-    while tl.atomic_add(flag_ptr, 0, sem="acquire", scope="sys") < seq:
+-        pass
++    # The flag lives in the peer GPU's memory. Read it with a plain acquire
++    # load, as csrc/custom_collective_common.cuh does: PCIe P2P between
++    # GeForce cards has no native atomics, so a remote read-modify-write is
++    # not atomic and can write a stale value over the peer's newer publish,
++    # leaving the flag behind forever.
++    flag = _load_acquire_sys(flag_ptr)
++    while flag < seq:
++        flag = _load_acquire_sys(flag_ptr)
+ 
+ 
+ class LabIpcAllGather:
+-- 
+2.43.0
+

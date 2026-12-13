@@ -78,6 +78,7 @@ from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
 )
 from vllm.platforms import current_platform
+from vllm.profiler import lab_nvtx
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -459,6 +460,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     self.speculator.free_unused_weights(self.model)
         time_after_load = time.perf_counter()
+        eager = self.vllm_config.model_config.enforce_eager
+        lab_nvtx.install_module_ranges(self.model, eager=eager)
+        lab_nvtx.install_module_ranges(
+            getattr(self.speculator, "model", None), eager=eager, root="draft"
+        )
 
         self.model_memory_usage = m.consumed_memory
         logger.info(
@@ -2174,6 +2180,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.step_timing.forward_start()
 
         # Run model.
+        lab_nvtx.push("forward")
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
@@ -2222,6 +2229,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
+        lab_nvtx.pop("forward")
 
         self.kv_connector.finish_forward()
 
@@ -2334,9 +2342,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        lab_nvtx.push("sample")
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        lab_nvtx.pop("sample")
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2440,7 +2450,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
-            with self.draft_context():
+            with self.draft_context(), lab_nvtx.phase("draft"):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,
