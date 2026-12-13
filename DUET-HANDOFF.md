@@ -2,6 +2,127 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-gptq-iq4nl-p2xeqp` (GPTQ on the IQ4_NL codebook, vLLM + llama.cpp)
+
+Branch = `alexct/qwen4-integer-duet` (`2b5ed577`, merged in) + 5 commits. CPU only here (4 threads, no real
+weights): everything below was tested on synthetic matrices and a tiny random Qwen4, **never on the 35B snapshot**.
+User asked for one quantizer for both forks, so it is split into a model-agnostic core, a thin Qwen4 adapter and two
+thin writers; one calibration run gives both the CT checkpoint and a llama.cpp GGUF.
+
+### Layout
+
+- `tools/alexct_quant/` (no Qwen4, no checkpoint format): `gptq.py` (per-expert H accumulation from routed tokens,
+  damping `lambda * mean(diag H)` with per-expert retry x10 if Cholesky fails, upper Cholesky of H^-1 in fp64,
+  blocked lazy GPTQ over [E, N, K] batches, fallback to the direct search below M tokens), `iq4.py` (scale choosers:
+  `own`, `ggml-nl`, `ggml-xs`, each picking the group scale from the current error-updated weights and served in
+  `bf16 | fp16 | fp32 | xs`), `iq4_ggml.py` (moved here from the builder, bit-exact port unchanged; the old path is a
+  shim), `gguf_out.py` (llama.cpp-native IQ4_XS / IQ4_NL blocks into a copy of any source GGUF, every other tensor
+  and key copied byte for byte), tests in `tests/`.
+- `tools/as1/qwen4_builder/qwen4_gptq.py`: Qwen4 sequential calibration. Uses transformers' own
+  `Qwen4ExpTextDecoderLayer` (Qwen4Moe is a subclass; needs transformers with `models/qwen4_moe`, checked with
+  5.27.1) one layer at a time in fp32: PLE + hyper-connections + GDN/QSA attention -> router top-k -> H(gate/up) ->
+  GPTQ gate_up -> SwiGLU with the *quantized* gate/up -> H(down) -> GPTQ down -> routed output with quantized
+  experts + shared expert -> next layer. PLE rows are read from the 128 checkpoint shards on demand (the ~95 GiB
+  table is never loaded). Writes `CACHE/layer_LL.safetensors` + `layer_LL.json` receipt (tokens-per-expert
+  min/median/max/zero + log2 histogram, fallback count, GPTQ loss, damping raises, seconds). Subcommands:
+  `calibrate`, `gguf`, `info`. `--resume` checkpoints the hidden state after each layer.
+- `qwen4_iq4nl_ct.py --quantizer gptq-own|gptq-ggml-xs|gptq-ggml-nl --gptq-cache DIR`: the CT build takes codes and
+  scales from the cache (exactly, checked); layers missing from the cache are calibrated first if `--calib-file` is
+  given, otherwise use the same search without GPTQ and are listed in the receipt (`routed_experts.gptq`).
+
+### Flags
+
+`--gptq-damp` (0.01), `--gptq-blocksize` (256), `--calib-file` (repeatable; `.txt` tokenized with the snapshot's
+tokenizer, or `.npy`/`.json` token ids), `--calib-tokens` (128 x 2048), `--seq-len` (2048), `--min-expert-tokens`
+(default **K**: 2048 for gate/up, 512 for down; see below), `--gptq-layers` / `--layers`, `--gptq-imatrix` (fallback
+experts use the pinned imatrix rule, otherwise mean x^2 of the calibration tokens), `--gptq-format`. The cache must
+be made in the format the CT serves, because GPTQ compensates the served value's error, and the builder refuses a
+mismatch: `--scales bf16` -> cache `bf16` (observer `alexct_iq4nl`); `--scales fp32` -> `xs` for gptq-ggml-xs (= real
+IQ4_XS headers, so `VLLM_ALEXCT_IQ4XS=compact` and the GGUF writer both work), `fp16` for gptq-ggml-nl (also valid
+GGUF IQ4_NL), `fp32` for gptq-own.
+
+### Commands (Hub; SNAP, IMX, QRTN, PLE, GGUF as usual; CORPUS = imatrix_corpus.txt plus any extra text)
+
+```
+git fetch origin claude/duet-gptq-iq4nl-p2xeqp && git merge --ff-only FETCH_HEAD
+python3 tools/alexct_quant/tests/test_gptq.py                       # expect ALL GPTQ TESTS PASSED (~10 s)
+python3 tools/alexct_quant/tests/test_gguf_out.py $LLAMA            # expect ALL GGUF OUT TESTS PASSED
+python3 tools/as1/qwen4_builder/test_qwen4_gptq.py                  # expect ALL QWEN4 GPTQ TESTS PASSED (~3 min)
+```
+Quick probe (layers 0-4 only, 32 x 2048 tokens; logs seconds per layer, so it also gives the real runtime):
+```
+python3 tools/as1/qwen4_builder/qwen4_gptq.py calibrate $SNAP --cache /var/tmp/gptq-xs --quantizer gptq-ggml-xs \
+    --format xs --calib-file $CORPUS --calib-tokens 65536 --layers 0-4 --imatrix $IMX --threads 44 --check-error
+python3 tools/as1/qwen4_builder/qwen4_gptq.py info --cache /var/tmp/gptq-xs
+python3 tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --mode all --threads 44 --quantizer gptq-ggml-xs --scales fp32 \
+    --gptq-cache /var/tmp/gptq-xs --gptq-layers 0-4 $SNAP --imatrix $IMX --write OUT --q-rtn $QRTN --ple $PLE
+```
+(layers 5-39 then use plain ggml-xs, i.e. exactly today's `--quantizer ggml-xs --scales fp32` baseline.)
+Full build (all 40 layers; calibrates into the cache first, resumable, then writes the CT):
+```
+python3 tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --mode all --threads 44 --quantizer gptq-ggml-xs --scales fp32 \
+    --gptq-cache /var/tmp/gptq-xs-full --calib-file $CORPUS --gptq-imatrix $IMX $SNAP --imatrix $IMX \
+    --write OUT --q-rtn $QRTN --ple $PLE
+python3 tools/as1/qwen4_builder/qwen4_gptq.py gguf --cache /var/tmp/gptq-xs-full --src-gguf $GGUF --out q4-gptq-xs.gguf
+```
+The GGUF keeps every non-expert tensor and key of `$GGUF` byte for byte and adds `alexct.quant.experts`.
+`--quantizer gptq-own --scales bf16` (cache `bf16`) is the 4.5 bpw `alexct_iq4nl` variant.
+
+### Verified here (CPU)
+
+- Core: with H = diag(imatrix) GPTQ reproduces the direct search bit for bit (7 chooser/format pairs); the direct
+  `own` path equals the builder's quantizer and the ggml paths equal `iq4_ggml` bytes; on synthetic correlated
+  inputs GPTQ output error ||XW - XW_hat||_H is 0.08-0.16 of the direct search's (0.07-0.13 on held-out tokens).
+- GGUF writer: blocks decode with ggml's own `dequantize_row_iq4_xs/_iq4_nl` (compiled from llama.cpp-pascal
+  `5193ef1`) to exactly what GPTQ used; metadata, order and other tensors unchanged; fused `ffn_gate_up_exps` and
+  separate gate/up both handled. `iq4_ggml` still ALL BIT-EXACT after the move.
+- Qwen4 driver on a tiny random config (4 layers: 3 GDN incl. one PLE layer, 1 QSA; 16 experts top-4, hc 4), saved
+  with the real naming and PLE shards: identity forward matches `Qwen4ExpTextModel` to 4e-7; GPTQ through every
+  layer gives 0.0287 final hidden-state error vs 0.0380 for the direct search (held-out tokens 0.0308 vs 0.0382, the
+  direct one even tuned on those tokens); fallback experts counted; the CT hook returns cached codes/scales exactly
+  for gate/up/down in bf16 and xs; GGUF IQ4_XS and IQ4_NL from the cache decode exactly with gguf-py.
+
+### Not verified
+
+Anything on the real model: config/tokenizer loading of the actual snapshot, RAM, runtime, the 3090 load of the CT
+or the GGUF, and KLD. Hybrid mode (`--mode hybrid`) calibrates the int5 layers' forward with IQ4 direct weights,
+not their int5 g128 values (`qwen4_gptq.py --forward-unselected bf16` is the other option); all-IQ4 is the
+intended use. Layers outside `--layers` but before the last one are forwarded with the direct search using the
+calibration tokens' own mean x^2, not the pinned imatrix, so they differ slightly from the CT's plain layers.
+
+### Runtime and memory (estimate, please replace with the probe's numbers)
+
+GPTQ solve measured here at real shapes, 4 threads: ggml-xs 1.4 s (gate_up) + 0.6 s (down) per expert, own 0.9 +
+0.4 s, i.e. ~8 min per layer on 4 threads. On 44 Broadwell threads I expect ~1-2 min per layer for the solve, plus
+~1-2 min per layer for the forward and Hessians at 128 x 2048 tokens: **roughly 1.5-3 h for all 40 layers**, about
+linear in `--calib-tokens`. Peak RAM ~40 GB at 128 x 2048 (hidden state 8.6 GB x2, H 4.3 GB, one fp32 layer);
+`--resume` writes 8.6 GB per layer to the cache dir.
+
+### Notes
+
+- `--min-expert-tokens` defaults to K, not 64: on the tiny model GPTQ from fewer tokens than inputs overfit the
+  calibration text (held-out error worse than direct at ~1 token per input; fine at 4). At 128 x 2048 tokens and
+  top-8 of 256 the average expert sees ~8k tokens, so only the tail falls back; the receipt says how many.
+- Calibration text: the imatrix corpus alone is ~51k tokens (25 x 2048); add a WikiText/code/chat mix for 128 x 2048.
+
+### What to KLD first (all 40 layers IQ4, router FP32; target < 0.0470)
+
+1. Probe build (GPTQ layers 0-4, ggml-xs rest) vs plain `--quantizer ggml-xs --scales fp32`: isolates GPTQ's effect
+   on the most sensitive layers with everything else identical.
+2. Full `gptq-ggml-xs --scales fp32`, with and without `VLLM_ALEXCT_IQ4XS=compact` (must match each other).
+3. Full `gptq-own --scales bf16` (vs today's own 0.0496).
+4. Same cache as 2 through `qwen4_gptq.py gguf` in llama.cpp (vs its imatrix IQ4_XS 0.0503).
+If 1 shows no gain, try `--gptq-damp 0.03` and more tokens before anything else.
+
+### Porting to llama.cpp's quantize tool later (not done; nothing pushed to the llama.cpp fork)
+
+Ready to port as is: the GPTQ column loop + Cholesky of H^-1 (`gptq.py`, plain C with a small Cholesky, no ggml op
+needed), the choosers (they call `quantize_row_iq4_xs/_nl_impl`'s per-group search with a sigma2 argument, one small
+change), and the block packing (already ggml's layout). Needs new work there: llama-imatrix only collects the
+diagonal (`in_sum2`), so it would have to accumulate full per-expert X^T X (4.3 GB per layer for gate/up), and
+sequential calibration means re-running the model on partly quantized weights layer by layer. Until then the GGUF
+writer here gives llama.cpp the same weights.
+
 ## 2026-12-12 22:45 EST — speed-flag sweep A on the 3090s (cand = all-IQ4_NL + router FP32 + UVA, Duet venv)
 
 Baseline interleaved (5 passes): 1 stream ~296.8 tok/s, 8k prefill ~8630 tok/s (8689 / 8671 / 8412 / 8642 / 8714).

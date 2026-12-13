@@ -730,7 +730,7 @@ def main():
     g.add_argument("--min-expert-tokens", type=int, default=None, help="default K (2048 gate/up, 512 down)")
     args, rest = p.parse_known_args()
     if args.imp_zero is None:
-        args.imp_zero = "floor" if args.quantizer == "own" else "keep"
+        args.imp_zero = "floor" if args.quantizer.removeprefix("gptq-") == "own" else "keep"
     modes = parse_layer_modes(args.layer_mode)         # fail fast on a bad spec
     parse_layer_efforts(args.layer_effort)
     gptq = args.quantizer in GPTQ
