@@ -114,7 +114,7 @@ def install_importance(args):
     import numpy as np
 
     def importance(self, layer, projection, expert, k):
-        CUR.update(layer=layer, projection=projection, expert=expert)
+        CUR.update(layer=layer, projection=projection, expert=expert, stats=self)
         values = ORIG_IMPORTANCE(self, layer, projection, expert, k)      # validation + floor rule
         if values is None or args.imp_zero == "floor":
             return values
@@ -124,24 +124,150 @@ def install_importance(args):
     base.CalibratedStats.importance = importance
 
 
+QUANTIZERS = ("own", "ggml-xs", "ggml-nl", "xs-scale32", "nl-scale32")
+GAINS = ("lsq", "unbiased-block", "unbiased-row")
+MEAN_IMP = {}
+
+
+def mean_observed_importance(stats, layer, projection, k, imp_zero):
+    """--imp-unobserved mean: average of the layer's observed expert rows for this projection, each row first
+    normalized to mean 1 (so busy experts do not dominate), after the --imp-zero rule."""
+    import numpy as np
+    key = (layer, projection, imp_zero)
+    if key not in MEAN_IMP:
+        acc, n_obs = np.zeros(k, np.float64), 0
+        for e in range(base.EXPERTS):
+            raw, cnt = read_importance(stats, layer, projection, e, k)
+            if cnt == 0:
+                continue
+            row = raw / np.float32(cnt)
+            if imp_zero == "floor":
+                pos = row[row > 0]
+                row = np.where(row > 0, row, pos.mean() * 0.01)
+            acc += row / row.mean()
+            n_obs += 1
+        MEAN_IMP[key] = (acc / max(n_obs, 1)).astype(np.float32)
+    return MEAN_IMP[key]
+
+
+def parse_layer_modes(specs):
+    """--layer-mode 'LAYERS:QUANTIZER[:GAIN]', LAYERS like 0-4,35-39 -> {layer: (quantizer, gain or None)}."""
+    out = {}
+    for spec in specs or ():
+        parts = spec.split(":")
+        if len(parts) not in (2, 3) or parts[1] not in QUANTIZERS or (len(parts) == 3 and parts[2] not in GAINS):
+            raise ValueError(f"bad --layer-mode {spec!r}")
+        for r in parts[0].split(","):
+            lo, _, hi = r.partition("-")
+            for layer in range(int(lo), int(hi or lo) + 1):
+                out[layer] = (parts[1], parts[2] if len(parts) == 3 else None)
+    return out
+
+
+def apply_gain(torch, x, idx, scale, v, gain):
+    """Rescale with the codes fixed. lsq: unchanged (the searches end on least-squares scales, whose output gain is
+    sum(v x w_hat) / sum(v x^2) = 1 - relative error < 1, a shrink). unbiased-block: per 32-block
+    d = sum(v x^2) / sum(v x L) (either sign), so sum(v x w_hat) = sum(v x^2) in every block. unbiased-row: one factor per output
+    row so the row's gain is 1 (smaller error cost than per block). v = the imatrix weight (not the search weight)."""
+    if gain == "lsq":
+        return scale
+    n, k = x.shape
+    grid = torch.tensor(KV_IQ4NL, dtype=torch.float32)
+    L = grid[idx].view(n, k // GS, GS)
+    xb = x.view(n, k // GS, GS)
+    vb = v.view(1, k // GS, GS) if v.dim() == 1 else v.view(n, k // GS, GS)
+    s = scale.float()
+    if gain == "unbiased-block":
+        num = (vb * xb * xb).sum(-1)
+        den = (vb * xb * L).sum(-1)
+        ok = (num > 0) & (den != 0)                  # den < 0 with a negative scale (IQ4_XS's usual sign)
+        new = torch.where(ok, num / torch.where(ok, den, torch.ones_like(den)), s)
+    else:
+        w_hat = s.unsqueeze(-1) * L
+        num = (vb * xb * w_hat).sum((-1, -2))
+        den = (vb * xb * xb).sum((-1, -2))
+        g = torch.where(den > 0, num / torch.where(den > 0, den, torch.ones_like(den)), torch.ones_like(den))
+        g = torch.where(g > 0, g, torch.ones_like(g))
+        target = s / g.unsqueeze(-1)
+        # A ~0.3% row correction is below half a BF16 step (0.4%), so plain rounding would mostly give the old
+        # scales back. Round each block's scale down or up (the two BF16 values around its target) with the
+        # output-gain error carried along the row, so the row's gain stays 1 after rounding.
+        c = (vb * xb * L).sum(-1)                                       # block contribution per unit scale
+        bits = target.contiguous().view(torch.int32)
+        lo = (bits & -65536).view(torch.float32)                         # BF16 value toward zero
+        hi = ((bits & -65536) + 65536).view(torch.float32)              # next BF16 value away from zero
+        exact = lo == target
+        carry = torch.zeros(n)
+        out = torch.empty_like(target)
+        for b in range(target.shape[1]):
+            cb = c[:, b]
+            want = target[:, b] + torch.where(cb != 0, carry / torch.where(cb != 0, cb, torch.ones_like(cb)),
+                                              torch.zeros_like(cb))
+            pick = torch.where((want - lo[:, b]).abs() <= (hi[:, b] - want).abs(), lo[:, b], hi[:, b])
+            pick = torch.where(exact[:, b], target[:, b], pick)
+            out[:, b] = pick
+            carry = carry + (target[:, b] - pick) * cb
+        new = out
+    return new.to(torch.bfloat16)
+
+
 def make_quantizer(args, torch):
-    """bits-4 expert quantizer for --quantizer; returns quantize(t, bits, gs, imp) -> (int8 codes, bf16 scales)."""
-    if args.quantizer == "own":
-        return make_iq4nl_quantizer(torch, args.steps, args.refit)
+    """bits-4 expert quantizer; returns quantize(t, bits, gs, imp) -> (int8 codes = index - 8, bf16 scales [n, k/32]).
+    Quantizers (output format is always IQ4_NL indices + one BF16 scale per 32):
+      own         the search above (llama.cpp-style weights, both extremes, +-steps, refit passes);
+      ggml-xs     llama.cpp quantize_iq4_xs, bit-exact; scale = bf16(fp16 d * (ls - 32));
+      ggml-nl     llama.cpp quantize_iq4_nl, bit-exact; scale = bf16(fp16 d);
+      xs-scale32  ggml-xs's per-32 search (sigma2 over 256, ntry 7) but no 6-bit step: scale = bf16(block LSQ scale),
+                  codes re-picked against that bf16 scale (the served value);
+      nl-scale32  the same with ggml-nl's search (sigma2 over 32).
+    --gain applies to any of them (codes kept). --layer-mode overrides per layer."""
+    own = make_iq4nl_quantizer(torch, args.steps, args.refit)
+    per_layer = parse_layer_modes(getattr(args, "layer_mode", None))
+    warned = set()
+
+    def importance_for(imp, k):
+        """(search importance or None for llama.cpp's no-imatrix x^2 weight, gain weight)"""
+        if imp is not None:
+            return imp.float(), imp.float()
+        rule = args.imp_unobserved
+        if rule == "mean":
+            m = torch.from_numpy(mean_observed_importance(CUR["stats"], CUR["layer"], CUR["projection"], k,
+                                                          args.imp_zero))
+            return m, m
+        if rule == "x2":
+            return None, torch.ones(k)
+        return torch.ones(k), torch.ones(k)
 
     def quantize(t, bits, gs, imp):
         assert bits == 4 and gs == GS
+        quantizer, gain = per_layer.get(CUR.get("layer"), (args.quantizer, None))
+        gain = gain or args.gain
         x = t.float()
-        if args.src_round == "f16":
+        if args.src_round == "f16" and quantizer.startswith("ggml"):
             x = x.half().float()
-        qw = imp.float() if imp is not None else torch.ones(x.shape[1])
-        if args.quantizer == "ggml-xs":
+        n, k = x.shape
+        qw, v = importance_for(imp, k)
+        if quantizer == "own":
+            if qw is None and "x2" not in warned:
+                warned.add("x2")
+                print("note: --imp-unobserved x2 is a llama.cpp weight; 'own' uses ones there", flush=True)
+            c, sc = own(t, 4, GS, qw if qw is not None else torch.ones(k))
+            idx = c.long() + 8
+        elif quantizer == "ggml-xs":
             q = iq4_ggml.quantize_iq4_xs(x, qw, fma=args.fma)
-        elif args.quantizer == "ggml-nl":
+            idx, sc = q["idx"], q["scale"].to(torch.bfloat16)
+        elif quantizer == "ggml-nl":
             q = iq4_ggml.quantize_iq4_nl(x, qw, fma=args.fma)
+            idx, sc = q["idx"], q["scale"].to(torch.bfloat16)
+        elif quantizer in ("xs-scale32", "nl-scale32"):
+            sigma = iq4_ggml.QK_K if quantizer == "xs-scale32" else iq4_ggml.BLOCK
+            bs, _ = iq4_ggml.block_search(x, qw, 7, sigma, args.fma)
+            sc = bs.to(torch.bfloat16)
+            idx = iq4_ggml.codes_for_scales(x, sc.float())
         else:
-            raise ValueError(args.quantizer)
-        return (q["idx"] - 8).to(torch.int8), q["scale"].to(torch.bfloat16)
+            raise ValueError(quantizer)
+        sc = apply_gain(torch, t.float(), idx, sc, v, gain)
+        return (idx - 8).to(torch.int8), sc
 
     return quantize
 
@@ -218,7 +344,9 @@ def install(args, torch):
         r["routed_experts"] = {"mode": args.mode, "alexct_iq4nl": {"codebook": "llama.cpp kvalues_iq4nl", "group_size": GS,
                                "scale_dtype": "bfloat16", "bits_per_weight": 4.5, "search_steps": args.steps,
                                "refit_passes": args.refit, "quantizer": args.quantizer, "fma": args.fma,
-                               "src_round": args.src_round, "imp_zero": args.imp_zero},
+                               "src_round": args.src_round, "imp_zero": args.imp_zero,
+                               "gain": args.gain, "imp_unobserved": args.imp_unobserved,
+                               "layer_mode": args.layer_mode},
                                "int5": {"group_size": W5_GS, "quantizer": "native AVX2 LSQ" if args.w5_native_lsq else "q_rtn lsq"},
                                "builder": "tools/as1/qwen4_iq4nl_ct.py"}
         r["recommended_humming_input"] = {"dtype": "int8", "allow_fallback": False}
@@ -411,8 +539,15 @@ def main():
     p.add_argument("--probe", type=int)
     p.add_argument("--probe-experts", type=int, default=8)
     p.add_argument("--mode", choices=("all", "hybrid"), default="hybrid")
-    p.add_argument("--quantizer", choices=("own", "ggml-xs", "ggml-nl"), default="own",
-                   help="own: the search above; ggml-xs / ggml-nl: bit-exact llama.cpp quantize_iq4_xs / _nl port")
+    p.add_argument("--quantizer", choices=QUANTIZERS, default="own",
+                   help="expert quantizer, see make_quantizer (ggml-xs / ggml-nl: bit-exact llama.cpp port)")
+    p.add_argument("--gain", choices=GAINS, default="lsq",
+                   help="scale gain with codes fixed: lsq (as searched), unbiased-block, unbiased-row")
+    p.add_argument("--imp-unobserved", choices=("ones", "mean", "x2"), default="ones",
+                   help="importance for the 183 unobserved expert projections: ones (llama.cpp and the base "
+                        "builder), mean (mean of the layer's observed rows), x2 (llama.cpp's no-imatrix x^2 weight)")
+    p.add_argument("--layer-mode", action="append",
+                   help="per-layer override 'LAYERS:QUANTIZER[:GAIN]', e.g. 0-4,35-39:ggml-xs (repeatable)")
     p.add_argument("--fma", action="store_true", help="ggml-*: reproduce a llama.cpp build with FMA contraction")
     p.add_argument("--src-round", choices=("none", "f16"), default="none",
                    help="ggml-*: quantize F16-rounded weights (GGUF converted with --outtype f16)")
@@ -424,6 +559,7 @@ def main():
     args, rest = p.parse_known_args()
     if args.imp_zero is None:
         args.imp_zero = "floor" if args.quantizer == "own" else "keep"
+    parse_layer_modes(args.layer_mode)                 # fail fast on a bad spec
     import torch
     torch.set_num_threads(args.threads)
     if args.probe is not None:
