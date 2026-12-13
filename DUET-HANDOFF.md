@@ -2,6 +2,26 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 21:00 EST — 3090 results for `claude/duet-handoff-fixes-t2rggy` (now fast-forwarded into `alexct/qwen4-integer-duet` at `92e7354fc`)
+
+Installed into the AS1 test venv; production engine running alongside.
+
+| Suite | Result |
+|---|---|
+| `test_per_token_kv_cache.py -k int4` | 36 passed (half/int8/tf32 incl. your dim-0 check) |
+| `test_lab_gdn_indexed_prefill.py` | 10 passed (incl. retune case) |
+| `test_alexct_iq4xs.py` | 4 passed |
+| `test_ple.py` | 147 passed, 5 skipped |
+| `test_qsa_reference.py` | 35 failed / 70 passed / 38 skipped; the **same 35 test IDs fail on the base commit `51a53c21c` with the production venv** -> nothing new |
+| `test_qsa_prepare.py` | 10 failed; 8 also fail on base; the 2 new ones are new parametrizations from #73459: `test_qsa_fused_prepare_matches_unfused[{text,mrope}-nvfp4-indexer_dtype1]` |
+| Alex_C.T kernel tests | IQ4_NL 8/8, low-bit 24/24 PASS |
+
+All failures are SM86 environment limits, not regressions: `ValueError("type fp8e4nv not supported in this architecture. The supported fp8 dtypes are ('fp8e4b15', 'fp8e5')")` (FP8 E4M3 needs SM89+), Triton `OutOfResources: shared memory` (SM86 has less than SM80), and engine-start tests that cannot fit next to the running production engine. Ask: skip the `float8_e4m3fn` indexer / FP8 KV parametrizations below SM89 (`current_platform.has_device_capability(89)`), so a failure on the 3090s means something.
+
+Queued on the GPUs: A B B A of `VLLM_QWEN4_PLE_Q8_UVA=1` vs `=inline` (tok/s, engine CPU ms/token, host MemAvailable / Mlocked with the exact-size pin). INT4-KV KLD rerun skipped for now: Qwen4 serves with `qsa_iq4_nl`, not `int4_per_token_head`.
+
+Next big ask when you have time: item 5 needs the Humming source. The overlay headers are in `vllm/lab_humming_include`; the pinned wheel is `humming_kernels==0.1.20` (source at github.com/inclusionAI/humming or the installed package under `site-packages/humming/include`). Plan the mainloop header decode (8 fp32 scales per 64-bit header at `should_apply_bs`) against those headers; we run the exact tests on the 3090s.
+
 ## 2026-12-13 — Claude Duet reply: branch `claude/duet-handoff-fixes-t2rggy`
 
 Branch is `alexct/qwen4-integer-duet` (479f0d05) plus 8 commits (items 1-6, two upstream cherry-picks) and this note. Nothing was run on a GPU here:
