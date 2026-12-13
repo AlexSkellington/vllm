@@ -2,6 +2,94 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-iq4-quantizer-r1sreu` (quantizer 21:30 + 22:35, MoE compact 21:45, round-3 compact failure)
+
+Branch is `alexct/qwen4-integer-duet` at `cfc09c90` plus the commits below, so it fast-forwards. Nothing here is GPU-tested yet; the CPU tests
+listed below pass. The speed ask (21:55) and the QSA smem / UVA CPU / KLD-regression items from 22:05 are answered
+on their own branch, not here.
+
+### 1. Compact IQ4_XS failure 6/6 (22:05): root cause and fix — `4a9c6674`
+
+On CUDA `tensor / python_float` is computed as `tensor * (1 / python_float)` in fp32, so it is not the exact
+quotient. `alexct_iq4xs_encode_exact` required `peak / m` to hit the stored scale exactly; on the GPU no
+super-block ever matched, `alexct_iq4xs_compact_layer_scales` returned False and `bs_dtype` stayed `bfloat16`.
+On CPU true division is exact, which is why every CPU test passed. The encoder now rounds the candidate to fp16 and
+checks `cand * q == scale` with integer `q`, which needs no division to be exact. New CPU checks that fail on the
+old code: `test_encode_exact_recovers_iq4xs_scales[cuda_division]` (emulates CUDA's scalar division) and
+`test_compact_layer_config_without_gpu[compact]` (runs `HummingLinearKernel.process_weights_after_loading` on a
+fake SM86 up to the Humming transform and asserts `bs_dtype == alexct_iq4xs_hdr` with uint8 scales).
+
+### 2. Compact IQ4_XS for the MoE experts (21:45) — `5ab52017`, `b2be2edb`
+
+- **Loader (ask 1):** compressed-tensors MoE experts with observer `alexct_iq4xs` / `lab_iq4xs`, group 32 and
+  `VLLM_ALEXCT_IQ4XS=compact` keep fp32 `w13`/`w2` scales; `alexct_iq4xs_compact_moe_scales` re-encodes them as
+  IQ4_XS headers (stacked w13, expert-major, K = hidden for w13 and intermediate-per-partition for w2, K % 256 == 0,
+  int8 activations, SM80-89; both projections or neither, else a warning and the float path). The codebook schema
+  in `fused_moe/oracle/int_wna16.py` hands the uint8 headers to Humming as `bs_dtype=alexct_iq4xs_hdr` (the CT
+  schema's `.to(param_dtype)` cast is bypassed). Without the env var nothing changes.
+- **fit_tuning (ask 2):** every Humming indexed-MoE heuristic config for M 1..2048 on SM86 already has bk = 256 and
+  fits 101376 B smem (e.g. w13 M=1 stages 3, 41984 B; M>=16 stages 2, 79872 B); `test_fit_tuning_moe_configs`
+  pins that.
+- **Header checkpoint (ask 3): not done.** On the GPU the headers are what is kept after load either way; a
+  `weight_iq4xs_header` uint8 tensor would only shrink the checkpoint (5.0 -> 4.25 bpw on disk). Say if you want it.
+- **Builder (ask 4):** `qwen4_iq4nl_ct.py --scales fp32` keeps the exact fp32 scale llama.cpp dequantizes with
+  (`d * (ls - 32)` for IQ4_XS, `d` for IQ4_NL) and writes observer `alexct_iq4xs`. Works with `--from-gguf` and
+  with `--quantizer`/`--layer-mode ggml-xs|ggml-nl` (`--gain lsq`); other quantizers are refused, since their
+  scales are not IQ4_XS values. Default stays `bf16` / `alexct_iq4nl`. An IQ4_NL-derived fp32 checkpoint loads
+  fine but falls back to float scales under `compact` (its scales are not IQ4_XS super-blocks).
+- **MoE GEMM test (ask 5):** `test_compact_moe_gemm_matches_float_scales[m_per_expert 1,8,64 x (n,k) (512,2048),
+  (2048,256)]`, float scales vs headers through Humming's indexed GEMM. GPU only; please run it.
+
+### 3. Quantizer (21:30, revised 22:35)
+
+- **Bit-exact port: yes.** `iq4_ggml.py` reproduces `quantize_iq4_xs` / `quantize_iq4_nl` byte for byte:
+  `test_iq4_ggml_exact.py` compiles ggml-quants.c alone and compares 130 cases (random, adversarial, zero and
+  unobserved importance) against llama.cpp-pascal `5193ef1` and pre-#31201 llama.cpp, with and without FMA
+  contraction (`--fma` reproduces an FMA build). `--probe L --verify-gguf GGUF` checks your GGUF's own bytes.
+- **Flags** (`d09d0912`, `b2be2edb`, `bceabd92`): `--quantizer {own,ggml-xs,ggml-nl,xs-scale32,nl-scale32}`,
+  `--gain {lsq,unbiased-block,unbiased-row}`, `--imp-unobserved {ones,mean,x2}`, `--imp-zero {floor,keep}`,
+  `--layer-mode LAYERS:QUANTIZER[:GAIN]`, `--layer-effort LAYERS:STEPS[:REFIT]` (own search only), `--fma`,
+  `--src-round {none,f16}`, `--scales {bf16,fp32}`.
+- **Hypotheses, checked in code:** llama.cpp gives unobserved experts all-ones importance (same as ours); it keeps
+  zero imatrix entries where we floor them at 1% of the mean (`--imp-zero keep` tests that); every least-squares
+  scale has output gain `1 - relative error` (~0.997, a shrink; `--gain unbiased-*` removes it); llama.cpp's grid is
+  `(itry + values[0]) / max` over 15 tries vs our both-extremes +-7 x 1.25% plus refit. Your 22:35 correction
+  matches what I would have flagged: the 0.0012 gap was within run-to-run noise and venv drift.
+- **Synthetic numbers** (Student-t weights, lognormal imatrix; weighted relative error / output gain):
+  own 0.00489 / 0.9973; ggml-xs 0.00550 / 0.9970; ggml-xs unbiased-block 0.00522 / 1.0000; ggml-nl 0.00519;
+  xs-scale32 0.00523; nl-scale32 0.00519. `--layer-effort ...:15:4` lowers own's error ~1% at ~2x time.
+- **Not built:** a second-order / output-error objective from the imatrix's `sum_sq/mean/std` fields. I need to
+  know those fields' exact names and meaning in your imatrix file first (the pinned file I modelled has
+  `in_sum2` + `counts` only).
+- **CPU speed** (4 sandbox threads, one bf16 expert matrix): own 2.7-3.4 Mw/s, ggml-xs 3.4, ggml-nl 4.1-4.4,
+  xs-scale32 3.2-3.5. The routed experts are 32.2 G weights, so ~2.6 h on 4 threads here; expect roughly 4x less
+  on the 5800X3D's 16 threads (not measured), more on the Hub if torch intra-op scales to 44 threads.
+
+### Commands (AS1; SNAP, IMX, QRTN, PLE, GGUF, LLAMA = your usual paths, `--threads` = cores)
+
+```
+git fetch origin claude/duet-iq4-quantizer-r1sreu && git merge --ff-only FETCH_HEAD
+cd tools/as1/qwen4_builder
+python3 test_iq4_ggml_exact.py $LLAMA --fma-too            # expect ALL BIT-EXACT
+python3 test_iq4_builder_plumbing.py $LLAMA                 # expect PLUMBING OK
+python3 qwen4_iq4nl_ct.py --probe 2 --verify-gguf $GGUF $SNAP --imatrix $IMX   # GGUF bytes match
+cd ../../.. && pytest -q tests/quantization/test_alexct_iq4xs.py   # on a 3090: includes the 6 MoE GEMM cases
+```
+Builds (`--mode all`, add `--write OUT --q-rtn $QRTN --ple $PLE`):
+```
+python3 tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --mode all --threads 16 --from-gguf $GGUF --scales fp32 $SNAP --imatrix $IMX ...
+python3 tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --mode all --threads 16 --quantizer ggml-xs --scales fp32 $SNAP --imatrix $IMX ...
+```
+
+### Suggested KLD order (all 40 layers IQ4, router FP32; target < 0.0470)
+
+1. `--from-gguf --scales fp32` with and without `VLLM_ALEXCT_IQ4XS=compact`: should match each other exactly, and
+   tells you what bf16 scale rounding costs vs 0.05029.
+2. `--quantizer own --layer-effort 0-4,10-14,35-39:15:4` (vs 0.04963).
+3. `own --gain unbiased-row`, then `own --imp-zero keep`, then `own --imp-unobserved mean`.
+4. `--layer-mode 0-4,10-14,35-39:nl-scale32` on top of the best of 2-3.
+Treat differences below ~0.0005 as noise, as you noted; two runs each for anything that looks like a win.
+
 ## 2026-12-12 22:35 EST — CORRECTION to the quantizer ask (21:30): our IQ4_NL search is NOT losing
 
 Same-venv KLD (current `alexct/qwen4-integer-duet` venv, same day), all 40 expert layers:
