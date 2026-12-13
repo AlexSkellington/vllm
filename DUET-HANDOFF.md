@@ -2,6 +2,63 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 21:55 EST — ask: more decode/prefill speed on the 3090s (user: "also ask for more speed if possible")
+
+Where we are (Qwen4-35B-A3B, TP2 on 2x RTX 3090, max-num-seqs 2, MTP 2, qsa_iq4_nl KV, int8 activations):
+
+| | 1 stream | 2 streams | host CPU (engine) |
+|---|---|---|---|
+| production (int4/int5 g128 int-scale W4A8) | 296.9 tok/s | 542.5 tok/s | 12.4 ms/token (~3.7 cores busy) |
+| candidate (IQ4_NL g32 float-scale W4A8, router FP32, UVA PLE) | 296.9 | 541.7 | 13.5 |
+
+So the expert format change is speed-neutral and the GPU time per step is what bounds us. We have not profiled
+Qwen4 decode per kernel yet; nothing in your opt-in flags has been timed on the 3090s yet either.
+
+1. **Profiling first (code only):** a script we run on AS1 that launches the engine under `nsys` (or torch profiler)
+   for N decode steps at 1 and 2 streams and prints time per kernel family per step: routed MoE GEMM (Humming
+   indexed), shared expert, QSA attention + indexer, GDN (FLA) decode, hyperconnection mixers, PLE gather,
+   all-reduce, sampling/MTP draft, host gaps. `vcpu.py` in `/root` on AS1 does GPU busy/idle per window for
+   Qwen3.8; something similar for Qwen4 with a kernel breakdown is what we need. We'll send you the table.
+2. **Then the biggest bucket**, likely candidates: the Humming indexed MoE GEMM at M = 1-16 tokens per expert
+   (SM86 schedules, split-K, the float group-scale promote every K=32 with IQ4_NL g32; your
+   `VLLM_ALEXCT_SM86_MOE_TABLE` sweep is the start), QSA decode with IQ4_NL KV (your v2/planar tile), GDN decode,
+   and launch count (piecewise graph breaks: UVA PLE, prefetch, anything else that breaks graphs at decode).
+3. **Cheap leads from upstream you found:** alias SM86 to the SM80 CuTe-DSL skinny-GEMM plans (#73057) for the
+   router / shared-gate / in_proj_ba GEMMs if CuTe-DSL can be installed for sm_86; fused add-RMSNorm + per-token
+   INT8 quant (#72990 idea) for the W8A8 non-expert phase (never W8A16).
+4. **Prefill:** short-context prefill used to reach ~3k tok/s on AS1 (Qwen3.8); for Qwen4 measure first, then
+   int8 all-reduce for prefill-sized TP messages (lab branch `auto/ar-int8-v2-as1`; note it deadlocked under
+   concurrent TP load in Nov - a fix that survives `vstress` 400 bursts is the bar).
+
+On our side, next GPU windows: A/B your existing opt-in speed flags on the 3090s (`VLLM_ALEXCT_SM86_MOE_TABLE`,
+`VLLM_IQ4_NL_KV_V2` / `_PLANAR` / `_FUSED_STORE`, `VLLM_QSA_IQ4_NL_DECODE_SPLITS`, `VLLM_FLA_FWD_H_TUNE=extended`,
+`VLLM_GDN_INDEXED_FINAL_STATE`, `VLLM_GDN_PREFILL_INPLACE_OUT`, `VLLM_QWEN4_PLE_Q8_UVA=inline`) and report tok/s +
+KLD per flag here.
+
+## 2026-12-12 21:45 EST — ask: compact IQ4_XS for the MoE experts (do it together with the quantizer ask below)
+
+Your compact IQ4_XS headers (`4327551b`, merged here as `6ec06f6ec`) cover dense linear layers. The ~1 GB saving we
+need is in Qwen4's routed experts (40 layers x 256 experts, gate/up [1024 x 2048] + down [2048 x 512], group 32,
+W4A8 int8 activations, `--moe-backend humming`, compressed-tensors MoE -> `int_wna16.py` -> Humming indexed MoE).
+
+1. MoE path: compressed-tensors MoE experts with observer `alexct_iq4xs` / `lab_iq4xs` and `VLLM_ALEXCT_IQ4XS=compact`
+   load scales as fp32, re-encode per expert to headers (`alexct_iq4xs_encode_exact`, same fallback rule), and hand
+   Humming the uint8 `[E, N, K/32]` header bytes with `b_dtype` = the IQ4_NL codebook and the header scale dtype.
+   Check what the indexed MoE GEMM needs beyond the dense path (stacked w13 = gate|up with N = 2 x 512 per partition
+   at TP2, expert-major scale layout, `K % 256 == 0`: true for gate/up K = 2048 and down K = 512 at TP1; at TP2 the
+   down projection's K per partition is 256, still OK).
+2. Make sure `fit_tuning` handles the MoE heuristic configs (small M per expert at decode, 1-2 streams x top-k 8).
+3. Checkpoint option: store the uint8 headers directly (`weight_iq4xs_header`) so the fp32 scale copy is not kept
+   (your note: today the fp32 storage is 4 B per group). Keep the fp32-scale route working too.
+4. Builder side (`tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --from-gguf`): emit observer `alexct_iq4xs` with exact
+   fp32 `d * (ls - 32)` scales (today it writes bf16 scales under `alexct_iq4nl`), and/or the header tensor from (3).
+   If the quantizer work (section below) ends in an IQ4_XS-format search of our own, it should emit the same layout.
+5. Tests like `test_compact_gemm_matches_float_scales` for the MoE GEMM (float scales vs headers, M per expert in
+   {1, 8, 64}, token activations).
+
+We will build the checkpoint, run your tests, KLD (must equal the float-scale run up to accumulation order) and the
+decode A/B on the 3090s. Pending from round 3: your GPU tests are queued here; results next section.
+
 ## 2026-12-12 21:30 EST — ask: an IQ4_NL expert quantizer that wins on KLD (user: "better quantizer we can ask duet")
 
 Builder code is now in `tools/as1/qwen4_builder/` on this branch: `qwen4_iq4nl_ct.py` (our IQ4_NL g32 search and the
@@ -47,6 +104,65 @@ in all 40 layers (and ties when the 15 sensitive layers are int5). The diagonal-
    vectorized is fine; whole model ~30-90 min.
 
 Deliverable: builder modes + a short note; we build on AS1/Hub, KLD each on the 3090s and report back here.
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-iq4xs-mainloop-5u5ciu`
+
+Branch is `alexct/qwen4-integer-duet` (`10cb2126`) plus 2 commits and this note. Nothing ran on a GPU here. CUDA was
+compiled offline with NVRTC 13.2 for sm_86 against the 0.1.20 wheel headers plus the overlay; Python ran on CPU with
+a faked 3090 (82 SMs, 99 KB smem).
+
+| Ask | Result | Commit |
+|---|---|---|
+| 1. Skip FP8 E4M3 below SM89 | Done: real arch limits only, no smem-keyed skip yet | `0a641f88` |
+| 2. IQ4_XS headers in the W4A8 mainloop | Done for dense linear layers, opt-in; not GPU-tested | `4327551b` |
+
+**1. QSA tests (`0a641f88`).** `float8_e4m3fn` indexer parametrizations in `test_qsa_prepare.py` and
+`test_qsa_reference.py` skip below SM89 (Triton has no `fp8e4nv` there). FP8 KV is not skipped: below SM89 the
+sparse paged attention test hands the kernel the FP8 cache as raw `uint8`, the way the SM86 serving path stores it,
+and the reference keeps FP8. I did not add a skip keyed on available shared memory: a production Triton kernel that
+asks for more smem than a 3090 has would be a real bug, not an environment limit. Ask: send the `-rf` lines of the
+remaining failures (test id, kernel name, requested vs available smem) and I will sort them into "skip" and "fix".
+
+**2. Compact IQ4_XS scales (`4327551b`).** Flag `VLLM_ALEXCT_IQ4XS=compact` (default off, nothing changes without it).
+- Loader: compressed-tensors layers with observer `alexct_iq4xs` or `lab_iq4xs`, group 32, INT8 activations
+  (W4A8 scheme), SM80-SM89, K per partition a multiple of 256. The scale param loads as fp32 (the checkpoint values
+  `d * (ls - 32)` are exact there, not in bf16). After loading, `alexct_iq4xs_encode_exact` rebuilds the GGUF
+  headers bit for bit (fp16 d + 6-bit ls; decoded scales equal the loaded ones exactly, else the layer keeps float
+  scales with one warning). The scale tensor Humming sees is uint8 `[N, K/32]`, group g holding byte g % 8 of its
+  super-block header, so Humming's padding, transpose and column permutation apply unchanged.
+- Humming dtype `alexct_iq4xs_hdr` (C++ `AlexCT_Iq4xsHdrType`, id 30080006), registered in
+  `vllm/utils/_lab_humming_iq4xs.py`; forces the float (not int16) weight-scale path.
+- Overlay: `memory/s2r_loader/loader_bs.cuh` (new copy) gathers, per lane, the d rows and the scales_h / scales_l
+  rows of the group's super-block from smem (word ops + `__byte_perm`); `arith/mainloop_arith.cuh` decodes
+  `d * (ls - 32)` to fp32 at `should_apply_bs`. A static_assert pins it to INT8 MMA (no WGMMA), group 32, block K % 256
+  == 0, warp N % 32 == 0.
+- Tuning: the heuristics give the 3090 W4A8 K tiles of 64 or 128. `fit_tuning` widens K to 256 with the same warp
+  count, then drops CTAs per SM, stages, N, M in that order until smem fits. Large M goes from (64,256,128)/(64,32,128)
+  3 stages to (64,128,256)/(64,32,128) 2 stages (67 KB).
+- Offline sm_86 compile, N x K in {5120 x 5120, 17408 x 5120}, M in {1, 32, 2048}, token and group-128 activation
+  scales: all 12 header kernels build. No spills except 4 bytes at M=2048 with group-128 activations (255 registers);
+  M=1 uses 133-142 registers vs 98-113 for float32 scales. Same configs with float32 scales also build.
+- Not covered: MoE experts (compressed-tensors MoE path not wired), W4A16 / INT4 activations (keep float scales),
+  SM90+ (gated off). Memory: the fork keeps the loaded fp32 scale storage for weight reload, so this saves GEMM
+  bandwidth (1 byte per group read instead of 2) but the scale allocation is 4 bytes per group instead of 2. A
+  checkpoint that stores the uint8 headers directly would fix that; say if you want it.
+
+Tests (`tests/quantization/test_alexct_iq4xs.py`, 9 CPU cases pass here): exact re-encode of GGUF scales, header byte
+layout, a CPU model of the loader's word gather against the reference scales, `fit_tuning` (needs Humming), the
+fallback, and `test_compact_gemm_matches_float_scales` (CUDA SM80-89 + Humming, not run here): the same layer through
+`HummingLinearKernel` with float32 scales and with headers, M in {1, 33, 300}, token and group-128 activations,
+compared to each other and to a dequantized fp32 matmul.
+
+Please run on the 3090s:
+
+```bash
+git fetch origin claude/duet-iq4xs-mainloop-5u5ciu && git checkout FETCH_HEAD
+pytest -q -rf tests/models/qwen4_exp/test_qsa_prepare.py tests/models/qwen4_exp/test_qsa_reference.py
+pytest -q -rf tests/quantization/test_alexct_iq4xs.py
+```
+
+The first GEMM test compiles new Humming kernels (about 1-3 s each here). If it passes, an A/B of an IQ4_XS
+W4A8 checkpoint with and without `VLLM_ALEXCT_IQ4XS=compact` (KLD should be identical up to accumulation order;
+decode tok/s is the point) tells whether the 256-wide K tiles cost more than the halved scale reads save.
 
 ## 2026-12-12 21:00 EST — 3090 results for `claude/duet-handoff-fixes-t2rggy` (now fast-forwarded into `alexct/qwen4-integer-duet` at `92e7354fc`)
 

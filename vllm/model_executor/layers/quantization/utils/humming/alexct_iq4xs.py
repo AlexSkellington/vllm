@@ -14,11 +14,23 @@ GGUF block without its codes:
     bytes 4-7  scales_l (4 low bits of each ls, two groups per byte)
 
 so a header is one aligned 64-bit load. Nothing here depends on a model.
+
+With VLLM_ALEXCT_IQ4XS=compact, INT8-activation Humming layers of IQ4_XS
+checkpoints (observer "alexct_iq4xs" / "lab_iq4xs") keep these headers on the
+GPU as their group scales (Humming scale dtype "alexct_iq4xs_hdr") and the GEMM
+decodes them; other layers keep float group scales. The loaded fp32 scale
+storage stays allocated (weight reload keeps it), so this saves GEMM bandwidth,
+not memory.
 """
+
+import os
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
+
+logger = init_logger(__name__)
 
 ALEXCT_IQ4XS_BLOCK = 256
 ALEXCT_IQ4XS_GROUP = 32
@@ -75,6 +87,85 @@ def alexct_iq4xs_encode(group_scales: torch.Tensor) -> torch.Tensor:
     d = (peak / -32).half()
     inv = torch.where(d == 0, 0.0, 1.0 / d.float())
     ls = (torch.round(scales * inv[..., None]).clamp(-32, 31) + 32).int()
+    return _alexct_iq4xs_pack(d, ls)
+
+
+def alexct_iq4xs_encode_exact(group_scales: torch.Tensor) -> torch.Tensor | None:
+    """Headers (uint8 [..., K / 256, 8]) that decode to `group_scales` (fp32
+    [..., K / 32]) bit for bit, or None if a super-block has no such header.
+
+    Scales that came from IQ4_XS (d * (ls - 32) in fp32, as the lab converter
+    writes them) always have one: for the largest magnitude s = d * m, d = s / m
+    is exact for the right m, and every other scale is then an integer multiple
+    of d. Runs at load time; it syncs with the device.
+    """
+    scales = group_scales.float().unflatten(-1, (-1, 8))
+    flat = scales.reshape(-1, 8)
+    peak = flat.gather(-1, flat.abs().argmax(-1, keepdim=True))
+    d = torch.zeros(flat.shape[0], dtype=torch.float16, device=flat.device)
+    ls = torch.full_like(flat, 32, dtype=torch.int32)
+    todo = peak.squeeze(-1) != 0
+    for m in (-32, *range(31, 0, -1), *range(-31, 0)):
+        idx = todo.nonzero().squeeze(-1)
+        if idx.numel() == 0:
+            break
+        exact = peak[idx] / m
+        cand = exact.half().float()
+        q = torch.round(flat[idx] / cand)
+        ok = (cand == exact).squeeze(-1) & (cand * q == flat[idx]).all(-1)
+        ok &= ((q >= -32) & (q <= 31)).all(-1)
+        d[idx[ok]] = cand[ok].squeeze(-1).half()
+        ls[idx[ok]] = (q[ok] + 32).int()
+        todo[idx[ok]] = False
+    if todo.any():
+        return None
+    return _alexct_iq4xs_pack(d.view(scales.shape[:-1]), ls.view(scales.shape))
+
+
+def alexct_iq4xs_group_bytes(headers: torch.Tensor) -> torch.Tensor:
+    """Headers as one byte per 32-weight group (uint8 [..., K / 32]): group g
+    holds byte g % 8 of its super-block's header. This is the weight-scale
+    tensor of the Humming scale dtype "alexct_iq4xs_hdr"."""
+    return headers.flatten(-2)
+
+
+def alexct_iq4xs_compact_enabled() -> bool:
+    return os.environ.get("VLLM_ALEXCT_IQ4XS", "").lower() == "compact"
+
+
+def alexct_iq4xs_compact_layer_scales(layer: torch.nn.Module) -> bool:
+    """Replace the fp32 group scales `weight_scale` [N, K / 32] of a Humming
+    linear layer by IQ4_XS header bytes, when the GEMM can decode them (INT8
+    MMA on SM80-SM89, whole super-blocks in K, exact headers). Returns whether
+    it did; otherwise the float scales stay as they are."""
+    from vllm.model_executor.utils import replace_parameter
+    from vllm.platforms import current_platform
+
+    scale = layer.weight_scale.data
+    k = scale.shape[-1] * ALEXCT_IQ4XS_GROUP
+    input_quant = getattr(layer, "_humming_input_quant_config", None) or {}
+    capability = current_platform.get_device_capability()
+    if (
+        scale.dtype != torch.float32
+        or input_quant.get("num_bits") != 8
+        or capability is None
+        or not 80 <= capability.to_int() < 90
+        or k != getattr(layer, "input_size_per_partition", k)
+        or k % ALEXCT_IQ4XS_BLOCK
+    ):
+        return False
+    headers = alexct_iq4xs_encode_exact(scale)
+    if headers is None:
+        logger.warning_once(
+            "IQ4_XS scales without an exact fp16 * 6-bit form; keeping float scales"
+        )
+        return False
+    replace_parameter(layer, "weight_scale", alexct_iq4xs_group_bytes(headers))
+    return True
+
+
+def _alexct_iq4xs_pack(d: torch.Tensor, ls: torch.Tensor) -> torch.Tensor:
+    """fp16 d [...] and 6-bit ls [..., 8] -> GGUF headers uint8 [..., 8]."""
     high = (ls >> 4) << (2 * torch.arange(8, device=ls.device))
     high = high.sum(-1)
     low = ls & 15
