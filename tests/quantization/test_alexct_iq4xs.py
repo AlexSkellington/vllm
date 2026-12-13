@@ -168,6 +168,34 @@ def test_header_gather_matches_scales():
         )
 
 
+class _Sm86:
+    """Device info of an RTX 3090 for Humming code paths run on the CPU."""
+
+    def __init__(self, index=0):
+        pass
+
+    index, name, is_ppu, sm_count = 0, "NVIDIA GeForce RTX 3090", False, 82
+    sm_version, sm_major, sm_minor = 86, 8, 6
+    max_smem_size, max_threads_per_block = 101376, 1024
+    l2_cache_size, max_registers_per_sm, memory_bandwidth_gbps = 6 << 20, 65536, 936
+    tensorcore_tops = {"float16": 71, "bfloat16": 71, "int8": 284, "int4": 568}
+
+
+def _fake_sm86(monkeypatch) -> None:
+    import humming.device
+
+    extension = type("Extension", (), {"_DeviceInfo": _Sm86})
+    monkeypatch.setattr(humming.device, "_get_device_info_extension", lambda: extension)
+    monkeypatch.setattr(humming.device, "get_device_index", lambda *a: 0)
+    monkeypatch.setattr(humming.device.DeviceInfo, "_instances", {})
+    monkeypatch.setattr(humming.device.current_device, "_value", None)
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda *a, **k: DeviceCapability(8, 6),
+    )
+
+
 class _StopAtTransform(Exception):
     pass
 
@@ -179,7 +207,6 @@ def test_compact_layer_config_without_gpu(compact, monkeypatch):
     compact layer on SM86, with CUDA division semantics but no GPU."""
     import contextlib
 
-    import humming.device
     import humming.transform
 
     from vllm.model_executor.kernels.linear.mixed_precision.humming import (
@@ -190,17 +217,6 @@ def test_compact_layer_config_without_gpu(compact, monkeypatch):
     )
     from vllm.scalar_type import scalar_types
 
-    class Sm86:
-        def __init__(self, index=0):
-            pass
-
-        index, name, is_ppu, sm_count = 0, "sm86", False, 82
-        sm_version, sm_major, sm_minor = 86, 8, 6
-        max_smem_size, max_threads_per_block = 101376, 1024
-
-    class Extension:
-        _DeviceInfo = Sm86
-
     seen = {}
 
     def transform(config, tensors, **kwargs):
@@ -208,15 +224,9 @@ def test_compact_layer_config_without_gpu(compact, monkeypatch):
         raise _StopAtTransform
 
     _cuda_scalar_division(monkeypatch)
-    monkeypatch.setattr(
-        current_platform,
-        "get_device_capability",
-        lambda *a, **k: DeviceCapability(8, 6),
-    )
+    _fake_sm86(monkeypatch)
     monkeypatch.setattr(torch.cuda, "device", lambda *a: contextlib.nullcontext())
-    monkeypatch.setattr(humming.device, "_get_device_info_extension", lambda: Extension)
-    monkeypatch.setattr(humming.device, "get_device_index", lambda *a: 0)
-    monkeypatch.setattr(humming.transform, "DeviceInfo", Sm86)
+    monkeypatch.setattr(humming.transform, "DeviceInfo", _Sm86)
     monkeypatch.setattr(humming.transform, "transform_humming_tensors", transform)
 
     n, k = 256, 512
@@ -240,7 +250,7 @@ def test_compact_layer_config_without_gpu(compact, monkeypatch):
 
 
 @pytest.mark.skipif(not has_humming(), reason="needs Humming")
-def test_fit_tuning_uses_whole_super_blocks():
+def test_fit_tuning_uses_whole_super_blocks(monkeypatch):
     from humming import dtypes
     from humming.config import GemmType, LayerConfig
     from humming.utils.smem import estimate_smem_size_layer
@@ -248,6 +258,7 @@ def test_fit_tuning_uses_whole_super_blocks():
     from vllm.utils import _lab_humming_cache
     from vllm.utils._lab_humming_iq4xs import fit_tuning
 
+    _fake_sm86(monkeypatch)
     _lab_humming_cache.install()
 
     layer = LayerConfig(
@@ -358,6 +369,103 @@ def test_compact_gemm_matches_float_scales(m, act_group):
     torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=tol)
 
 
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and has_humming()
+        and current_platform.has_device_capability(80)
+        and not current_platform.has_device_capability(90)
+    ),
+    reason="compact IQ4_XS GEMM needs Humming INT8 MMA on SM80-SM89",
+)
+@pytest.mark.parametrize("m_per_expert", [1, 8, 64])
+@pytest.mark.parametrize("n, k", [(512, 2048), (2048, 256)])
+def test_compact_moe_gemm_matches_float_scales(m_per_expert, n, k):
+    """Indexed MoE GEMM (W4A8, token activations) with header scales matches
+    float scales; shapes are Qwen4 w13 / w2 per TP2 partition."""
+    import humming.tune as tune
+    from humming.forward import humming_forward
+    from humming.schema import HummingInputSchema, HummingWeightSchema
+    from humming.testing.data import generate_moe_tensors
+    from humming.transform import prepare_and_transform_humming_tensors
+
+    from vllm.utils import _lab_humming_cache
+
+    _lab_humming_cache.install()
+    num_experts, top_k = 4, 2
+    rows = _gguf_rows(num_experts * n, k, 11)
+    codes, headers = alexct_iq4xs_split_gguf(torch.from_numpy(rows))
+    scales = alexct_iq4xs_group_scales(headers)
+    tokens = m_per_expert * num_experts // top_k
+    flat_ids = torch.arange(tokens * top_k) % num_experts  # m_per_expert each
+    topk_ids = flat_ids.view(tokens, top_k).int().cuda()
+    x = torch.randn(tokens, k, dtype=torch.bfloat16, device="cuda")
+    input_schema = HummingInputSchema(
+        a_dtype="int8", input_scale_dtype="float32", input_quant_mode="dynamic_token"
+    )
+    outputs = []
+    for compact in (False, True):
+        if compact:
+            scale = alexct_iq4xs_group_bytes(alexct_iq4xs_encode_exact(scales.cuda()))
+        else:
+            scale = scales.to(torch.bfloat16)
+        schema = HummingWeightSchema(
+            b_dtype="iq4nl",
+            bs_dtype="alexct_iq4xs_hdr" if compact else "bfloat16",
+            weight_scale_group_size=32,
+        )
+        tensors = {
+            "weight": codes.view(num_experts, n, -1).cuda(),
+            "weight_scale": scale.view(num_experts, n, -1).cuda(),
+        }
+        config, tensors = prepare_and_transform_humming_tensors(
+            tensors,
+            shape_n=n,
+            shape_k=k,
+            weight_schema=schema,
+            input_schema=input_schema,
+            num_experts=num_experts,
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            torch_dtype=torch.bfloat16,
+            device="cuda",
+        )
+        assert (str(config.bs_dtype) == "alexct_iq4xs_hdr") == compact
+        tuning = tune._get_heuristics_config(config, tokens, gemm_type="indexed")
+        _, layout, sorted_ids, expert_ids, padded = generate_moe_tensors(
+            topk_ids,
+            num_experts,
+            gemm_type="indexed",
+            block_size_config=tuning["block_shape"][0],
+        )
+        out = humming_forward(
+            config,
+            x,
+            tensors["weight"],
+            weight_scale=tensors["weight_scale"],
+            sorted_ids=sorted_ids,
+            expert_ids=expert_ids,
+            num_tokens_padded=padded,
+            expert_layout=layout,
+            locks=torch.zeros(4096, dtype=torch.int32, device="cuda"),
+            top_k=top_k,
+            compute_config={"gemm_type": "indexed"},
+            tuning_config=tuning,
+        )
+        outputs.append(out.float().cpu())
+
+    ref, got = outputs
+    weight = _dequant(codes, scales).view(num_experts, n, k)
+    inputs = x.float().cpu().repeat_interleave(top_k, 0)
+    expected = torch.empty(tokens * top_k, n)
+    for e in range(num_experts):
+        rows_e = flat_ids == e
+        expected[rows_e] = inputs[rows_e] @ weight[e].T
+    tol = expected.abs().amax().item() * 2e-2
+    torch.testing.assert_close(got, ref, rtol=1e-2, atol=tol / 4)
+    torch.testing.assert_close(got, expected, rtol=0, atol=tol)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_compact_layer_scales_falls_back(dtype, monkeypatch):
     monkeypatch.setattr(
@@ -379,3 +487,166 @@ def test_compact_layer_scales_falls_back(dtype, monkeypatch):
             layer.weight_scale.data.unflatten(-1, (-1, 8))
         )
         torch.testing.assert_close(decoded, alexct_iq4xs_group_scales(headers))
+
+
+def _moe_layer(num_experts: int, hidden: int, inter: int, seed: int):
+    """Fake expert layer: fp32 IQ4_XS scales for w13 [E, 2I, H/32] and w2
+    [E, H, I/32], as the compressed-tensors MoE method loads them."""
+    from types import SimpleNamespace
+
+    layer = torch.nn.Module()
+    layer.layer_name = "model.layers.0.mlp.experts"
+    layer.moe_config = SimpleNamespace(
+        hidden_dim=hidden, intermediate_size_per_partition=inter
+    )
+    headers = {}
+    for name, n, k in (("w13", 2 * inter, hidden), ("w2", hidden, inter)):
+        rows = _gguf_rows(num_experts * n, k, seed)
+        _, header = alexct_iq4xs_split_gguf(torch.from_numpy(rows))
+        scale = alexct_iq4xs_group_scales(header).view(num_experts, n, -1)
+        param = torch.nn.Parameter(scale, requires_grad=False)
+        layer.register_parameter(f"{name}_weight_scale", param)
+        headers[name] = header.view(num_experts, n, -1, 8)
+    return layer, headers
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs Humming")
+@pytest.mark.parametrize("input_config", [None, {"dtype": "int8"}])
+def test_compact_moe_scales(input_config, monkeypatch):
+    from vllm import envs
+    from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (
+        alexct_iq4xs_compact_moe_scales,
+    )
+
+    _cuda_scalar_division(monkeypatch)
+    _fake_sm86(monkeypatch)
+    monkeypatch.setattr(envs, "VLLM_HUMMING_INPUT_QUANT_CONFIG", input_config)
+    # TP2 shapes of Qwen4: down projection K per partition 256.
+    layer, headers = _moe_layer(3, 512, 256, seed=7)
+    compact = input_config is not None
+    assert alexct_iq4xs_compact_moe_scales(layer) == compact
+    for name, header in headers.items():
+        scale = getattr(layer, f"{name}_weight_scale")
+        if not compact:
+            assert scale.dtype == torch.float32
+            continue
+        assert scale.dtype == torch.uint8
+        assert scale.shape == header.shape[:-2] + (header.shape[-2] * 8,)
+        torch.testing.assert_close(
+            alexct_iq4xs_group_scales(scale.data.unflatten(-1, (-1, 8))),
+            alexct_iq4xs_group_scales(header),
+            rtol=0,
+            atol=0,
+        )
+
+    # Neither sublayer changes when one cannot use headers (K = 128).
+    layer, _ = _moe_layer(2, 512, 128, seed=8)
+    assert not alexct_iq4xs_compact_moe_scales(layer)
+    assert layer.w13_weight_scale.dtype == torch.float32
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs Humming")
+@pytest.mark.parametrize("compact", [False, True])
+def test_moe_codebook_schema_keeps_headers(compact, monkeypatch):
+    """The IQ4_NL expert schema of the Humming MoE backend passes header bytes
+    through unchanged (the compressed-tensors schema casts float scales)."""
+    import contextlib
+
+    from compressed_tensors.quantization import QuantizationArgs
+
+    from vllm.model_executor.layers.fused_moe.oracle import int_wna16
+
+    _cuda_scalar_division(monkeypatch)
+    _fake_sm86(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "device", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr("vllm.envs.VLLM_HUMMING_INPUT_QUANT_CONFIG", {"dtype": "int8"})
+    seen = {}
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.utils.humming."
+        "convert_to_humming_moe_kernel_format",
+        lambda layer, **kwargs: seen.update(kwargs),
+    )
+    num_experts, hidden, inter = 2, 512, 256
+    layer, headers = _moe_layer(num_experts, hidden, inter, seed=9)
+    layer._alexct_iq4xs = compact
+    quant = QuantizationArgs(
+        num_bits=4,
+        type="int",
+        strategy="group",
+        group_size=32,
+        symmetric=True,
+        observer="alexct_iq4xs",
+    )
+    codes = torch.zeros(num_experts, 2 * inter, hidden // 8, dtype=torch.int32)
+    int_wna16.convert_to_wna16_moe_kernel_format(
+        int_wna16.WNA16MoEBackend.HUMMING,
+        layer,
+        quant,
+        codes,
+        codes,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+    )
+    schema, tensors = seen["weight_schema"].convert_humming(
+        tensors={"weight_packed": codes, "weight_scale": layer.w13_weight_scale.data},
+        shape_n_stacks=[inter, inter],
+        shape_k_stacks=[hidden],
+        param_dtype=torch.bfloat16,
+        num_experts=num_experts,
+        convert_symmetric_integer=False,  # a GPU op; unrelated to scales
+    )
+    assert str(schema.b_dtype) == "iq4nl"
+    assert (str(schema.bs_dtype) == "alexct_iq4xs_hdr") == compact
+    scale = tensors["weight_scale"]
+    if compact:
+        assert scale.dtype == torch.uint8
+        torch.testing.assert_close(
+            alexct_iq4xs_group_scales(scale.unflatten(-1, (-1, 8))),
+            alexct_iq4xs_group_scales(headers["w13"]),
+            rtol=0,
+            atol=0,
+        )
+    else:
+        assert scale.dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs Humming")
+def test_fit_tuning_moe_configs(monkeypatch):
+    """Indexed MoE heuristics at decode-sized M per expert get whole 256-deep
+    K tiles that fit SM86 shared memory, with the warp count kept."""
+    from humming import dtypes
+    from humming.config import GemmType, LayerConfig
+    from humming.utils.smem import estimate_smem_size_layer
+
+    from vllm.utils import _lab_humming_cache
+
+    _fake_sm86(monkeypatch)
+    _lab_humming_cache.install()
+    import humming.tune as tune
+
+    for n, k in ((512, 2048), (2048, 256), (1024, 2048), (2048, 512)):
+        layer = LayerConfig(
+            sm_version=86,
+            a_dtype=dtypes.int8,
+            b_dtype=dtypes.DataType.from_str("iq4nl"),
+            c_dtype=dtypes.bfloat16,
+            bs_dtype=dtypes.DataType.from_str("alexct_iq4xs_hdr"),
+            shape_n=n,
+            shape_k=k,
+            num_experts=256,
+            weight_scale_group_size=32,
+            input_quant_mode="dynamic_token",
+        )
+        for m in (1, 2, 8, 16, 64, 512):
+            cfg = tune._get_heuristics_config(layer, m, gemm_type="indexed")
+            (bm, bn, bk), (wm, wn, wk) = cfg["block_shape"], cfg["warp_shape"]
+            assert bk == 256 and bk % wk == 0 and wn % 32 == 0, cfg
+            smem = estimate_smem_size_layer(
+                layer,
+                (bm, bn, bk),
+                GemmType.INDEXED,
+                cfg["num_stages"],
+                warp_shape=(wm, wn, wk),
+                output_chunk_rows=cfg.get("output_chunk_rows", 0),
+            )
+            assert smem * cfg.get("num_ctas_per_sm", 1) <= _Sm86.max_smem_size

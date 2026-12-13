@@ -15,10 +15,11 @@ GGUF block without its codes:
 
 so a header is one aligned 64-bit load. Nothing here depends on a model.
 
-With VLLM_ALEXCT_IQ4XS=compact, INT8-activation Humming layers of IQ4_XS
-checkpoints (observer "alexct_iq4xs" / "lab_iq4xs") keep these headers on the
-GPU as their group scales (Humming scale dtype "alexct_iq4xs_hdr") and the GEMM
-decodes them; other layers keep float group scales. The loaded fp32 scale
+With VLLM_ALEXCT_IQ4XS=compact, INT8-activation Humming linear layers and
+MoE experts of IQ4_XS checkpoints (observer "alexct_iq4xs" / "lab_iq4xs") keep
+these headers on the GPU as their group scales (Humming scale dtype
+"alexct_iq4xs_hdr") and the GEMM decodes them; other layers keep float group
+scales. The loaded fp32 scale
 storage stays allocated (weight reload keeps it), so this saves GEMM bandwidth,
 not memory.
 """
@@ -133,34 +134,67 @@ def alexct_iq4xs_compact_enabled() -> bool:
     return os.environ.get("VLLM_ALEXCT_IQ4XS", "").lower() == "compact"
 
 
+def _compact_headers(scale: torch.Tensor, k: int) -> torch.Tensor | None:
+    """Header bytes for fp32 group scales [..., K / 32] of an INT8-activation
+    GEMM with K per partition `k`, or None where the kernel cannot use them."""
+    from vllm.platforms import current_platform
+
+    capability = current_platform.get_device_capability()
+    if (
+        scale.dtype != torch.float32
+        or capability is None
+        or not 80 <= capability.to_int() < 90
+        or k != scale.shape[-1] * ALEXCT_IQ4XS_GROUP
+        or k % ALEXCT_IQ4XS_BLOCK
+    ):
+        return None
+    headers = alexct_iq4xs_encode_exact(scale)
+    if headers is None:
+        logger.warning_once(
+            "IQ4_XS scales without an exact fp16 * 6-bit form; keeping float scales"
+        )
+        return None
+    return alexct_iq4xs_group_bytes(headers)
+
+
 def alexct_iq4xs_compact_layer_scales(layer: torch.nn.Module) -> bool:
     """Replace the fp32 group scales `weight_scale` [N, K / 32] of a Humming
     linear layer by IQ4_XS header bytes, when the GEMM can decode them (INT8
     MMA on SM80-SM89, whole super-blocks in K, exact headers). Returns whether
     it did; otherwise the float scales stay as they are."""
     from vllm.model_executor.utils import replace_parameter
-    from vllm.platforms import current_platform
 
-    scale = layer.weight_scale.data
-    k = scale.shape[-1] * ALEXCT_IQ4XS_GROUP
     input_quant = getattr(layer, "_humming_input_quant_config", None) or {}
-    capability = current_platform.get_device_capability()
-    if (
-        scale.dtype != torch.float32
-        or input_quant.get("num_bits") != 8
-        or capability is None
-        or not 80 <= capability.to_int() < 90
-        or k != getattr(layer, "input_size_per_partition", k)
-        or k % ALEXCT_IQ4XS_BLOCK
-    ):
+    scale = layer.weight_scale.data
+    k = getattr(layer, "input_size_per_partition", scale.shape[-1] * 32)
+    if input_quant.get("num_bits") != 8:
         return False
-    headers = alexct_iq4xs_encode_exact(scale)
-    if headers is None:
-        logger.warning_once(
-            "IQ4_XS scales without an exact fp16 * 6-bit form; keeping float scales"
-        )
+    if (header := _compact_headers(scale, k)) is None:
         return False
-    replace_parameter(layer, "weight_scale", alexct_iq4xs_group_bytes(headers))
+    replace_parameter(layer, "weight_scale", header)
+    return True
+
+
+def alexct_iq4xs_compact_moe_scales(layer: torch.nn.Module) -> bool:
+    """MoE version of `alexct_iq4xs_compact_layer_scales` for the expert-major
+    `w13_weight_scale` / `w2_weight_scale` [E, N, K / 32]: both or neither."""
+    from vllm.model_executor.layers.quantization.utils.humming.moe import (
+        humming_moe_input_schema,
+    )
+    from vllm.model_executor.utils import replace_parameter
+
+    if str(humming_moe_input_schema(layer)[0].a_dtype) != "int8":
+        return False
+    config = layer.moe_config
+    names = {"w13": config.hidden_dim, "w2": config.intermediate_size_per_partition}
+    headers = {}
+    for name, k in names.items():
+        header = _compact_headers(getattr(layer, f"{name}_weight_scale").data, k)
+        if header is None:
+            return False
+        headers[name] = header
+    for name, header in headers.items():
+        replace_parameter(layer, f"{name}_weight_scale", header)
     return True
 
 

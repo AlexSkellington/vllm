@@ -1758,14 +1758,31 @@ def convert_to_wna16_moe_kernel_format(
                     layer, quant_config=_humming_wna16_weight_schema(quant_config)
                 )
             else:  # lab (AS1 2026-11-22): codebook experts
+                from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (  # noqa: E501
+                    alexct_iq4xs_compact_moe_scales,
+                )
                 from vllm.utils.humming import BaseWeightSchema, dtypes
 
                 inner = BaseWeightSchema.from_config(_humming_wna16_weight_schema(quant_config))
+                # Alex_C.T: IQ4_XS experts keep their super-block headers as scales.
+                compact = getattr(layer, "_alexct_iq4xs", False) and (
+                    alexct_iq4xs_compact_moe_scales(layer)
+                )
+
+                hdr = dtypes.DataType.from_str("alexct_iq4xs_hdr") if compact else None
 
                 class _CodebookSchema:
-                    def convert_humming(self, *args, **kwargs):
-                        schema, tensors = inner.convert_humming(*args, **kwargs)
+                    def convert_humming(self, tensors, **kwargs):
+                        header = tensors["weight_scale"] if compact else None
+                        if header is not None:  # the inner schema casts scales
+                            tensors = tensors | {"weight_scale": header.float()}
+                        schema, tensors = inner.convert_humming(
+                            tensors=tensors, **kwargs
+                        )
                         schema.b_dtype = dtypes.DataType.from_str(book)
+                        if header is not None:
+                            schema.bs_dtype = hdr
+                            tensors["weight_scale"] = header
                         return schema, tensors
 
                 # Alex_C.T (2026-12-12): activations follow VLLM_HUMMING_INPUT_QUANT_CONFIG
