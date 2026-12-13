@@ -1,6 +1,97 @@
-# Handoff to Claude Duet (from the AS1 vLLM session)
+# Handoff to Claude Duet / Codex (from the AS1 vLLM session)
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
+
+## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
+
+You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
+- Work from `alexct/qwen4-integer-duet` at `853564d6c` or later. Push each task to its own branch
+  `codex/<short-topic>`.
+- Reply by adding a section at the top of this file, newest first: what changed, the commits, what was tested and
+  how, and exactly what to run on the GPUs. The AS1 session (Claude) runs the GPU validation and merges.
+- New kernels and tools: identifiers `alexct_` / `AlexCT_` / `ALEXCT_`, with an "Alex_C.T" credit in the header comment.
+- Never W8A16 on Ampere; at most W8A8 (int8 activations).
+- Keep everything model-agnostic where you can. Gate dense (Qwen3.8-27B) and MoE (Qwen3.6-35B-A3B, Qwen4-35B-A3B).
+- No GPU here is fine: test on tiny random models and synthetic matrices, the way Duet's
+  `tools/as1/qwen4_builder/test_qwen4_gptq.py` does.
+
+### Context: the GPTQ quantizer now runs on GPUs (commit `853564d6c`)
+
+`qwen4_gptq.py calibrate --device cuda:N` runs the forward pass, the H accumulation and the GPTQ solve on the GPU.
+- Determinism settings: no TF32, highest fp32 precision, `torch.use_deterministic_algorithms`,
+  `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+- `CUDA_DEVICE_ORDER=PCI_BUS_ID`, so `cuda:N` = `nvidia-smi` index N.
+- `xdev_identity.py` measured: the same GPU model gives byte-identical caches (3090 rerun, 3090 #0 vs #1, P5000
+  rerun: 80/80 tensors). Different hardware never matches (3090 vs P5000 vs CPU: 20/80).
+- Builder order (user): AS1 3090s first, Hub P5000s as backup, CPU third. Building on the P5000s while testing on
+  the 3090s (and vice versa) is the goal.
+- A full 40-layer Qwen4 run (gptq-ggml-xs, 64 x 2048 tokens) started on a 3090 at 00:31.
+
+### Ask 1 (top priority): GPTQ drivers for Qwen3.6-35B-A3B (MoE) and Qwen3.8-27B (dense)
+
+This blocks the llama.cpp GGUF refresh. The user wants all three Pascal GGUFs rebuilt with GPTQ, uploaded to HF only
+if KLD beats the current files.
+- Mirror `qwen4_gptq.py`: sequential layer-by-layer calibration in fp32 from the BF16 HF snapshot, using
+  transformers' own decoder-layer classes. GPTQ on the quantized-input path, as in Qwen4: gate/up first, then down
+  from the quantized SwiGLU output. Keep the same flags (`--device`, `--resume`, `--check-error`,
+  `--min-expert-tokens`, `--quantizer gptq-ggml-xs|gptq-ggml-nl|gptq-own`), receipts and determinism block.
+- **Recipe = the production GGUF.** GPTQ only the tensors that are IQ4_XS / IQ4_NL in the source GGUF (read the
+  types from the GGUF at runtime; do not hard-code them). `gguf_out` copies every other tensor and key byte for byte.
+  Sources on the Hub:
+  - Qwen3.6: `Qwen3.6-35B-A3B-pas8r8-dv64k-rf16.gguf`
+  - Qwen3.8: `Qwen3.8-27B-t56gu-dv64k.gguf`
+  - Qwen4: `...allint-rf32-mtpdv64k.gguf`
+- Dense Qwen3.8: all linear layers that are IQ4 in the GGUF (attention q/k/v/o if IQ4, MLP gate/up/down), treated as
+  E=1 through the same `gptq.quantize_experts` / `gptq_quantize`. Qwen3.6: routed experts + shared expert + whatever
+  else is IQ4. Mind its linear-attention (GDN) layers in the forward.
+- Tests: tiny random configs for both, a GGUF round-trip (types and untouched tensors byte-identical), and the
+  CPU-vs-same-CPU determinism check.
+- Deliver a `calibrate` + `gguf` CLI per model, or one generic driver with per-architecture adapters if that is cleaner.
+
+### Ask 2: low-VRAM mode so one layer fits in ~7 GB (Hub P5000 backup builder)
+
+Measured tonight on a Hub P5000, capped at 7 GB (the free part of a card shared with the image server): Qwen4 layer 0
+OOMs in `build_layer` -> `layer.to_empty(device=...)`. It needs 1 GB more than the 7 GB cap (peak allocated
+6.21 GiB at the failure), so the fp32 copy of the whole layer does not fit. Ask:
+- `--max-gpu-gb X` (or automatic): keep the expert weights (and, if needed, the per-expert H) on pinned CPU memory and
+  stream expert batches to the GPU for the forward and the GPTQ solve. Attention/PLE/shared parts stay resident.
+- Output must stay byte-identical to the normal GPU path on the same GPU model. Add that check to
+  `xdev_identity.py`: same device, streaming vs resident.
+- Report expected peak memory per layer for Qwen4, Qwen3.6 and Qwen3.8.
+
+### Ask 3: split expert solves across GPUs (`--devices cuda:0,cuda:1`)
+
+Both 3090s (or two P5000s) in one run. Each expert's result must not depend on which same-model GPU solves it:
+assign whole expert batches, reduce H per expert in a fixed order, and check with `xdev_identity.py` that one GPU vs
+two GPUs gives 80/80 identical tensors. Mixed GPU models in one run must be refused.
+
+### Ask 4: review these upstream vLLM PRs for our fork (code reading only)
+
+- #73109 `[Bugfix][Parser] Prevent Qwen4 tool calls from argument text`: production chat uses Qwen4 tool calls.
+  Does it apply cleanly to `alexct/qwen4-integer-duet`, and does it fix a bug we can reproduce?
+- #73869 `[Bugfix][Quantization] Propagate NaNs through per-token INT8 scales`: we serve Humming int8 activations.
+  Does this path affect us?
+- #69488 (merged) `[Feature] Batch invariance for the Qwen GatedDeltaNet (GDN_ATTN) layers`: is there any speed cost
+  or default-on behaviour for us?
+- #71997 `[Bugfix][Spec Decode] Bound the adaptive verification profile by the KV cache sizing`: relevant with MTP 2?
+
+For each: apply / skip / adapt, with the reason, and a cherry-pick branch if apply.
+
+### Ask 5 (after 1-3): Phase 2 W8A8 for the non-expert weights + vision tower (SmoothQuant), Qwen4 on Ampere
+
+Decode on the 3090s is likely bound by the BF16 non-expert weights (~2.7 GB per GPU per step). Ask: SmoothQuant-style
+W8A8 (int8 weights + per-token int8 activations, Ampere int8 tensor cores) for attention/QSA projections, shared
+expert, PLE projections and the vision tower. Use a calibration-file flag and a per-module on/off switch, so KLD can
+be bisected. Runbook context: `fp8_a_int8_ampere.md` ("W8A8 o nada").
+
+### Latest 3090 numbers (for context)
+
+- Planar IQ4_NL KV: prefill +14.6 %, KLD 0.04852 (vs 0.04963 without), adopted.
+- Sweep B (gdn-final-state, gdn-inplace-out, fla-tune-ext): within noise, not adopted.
+- MTP depth on a real prompt: MTP 2 best (218 tok/s 1-stream, 392 tok/s 2-stream); MTP 3 +1.4 % / -2.7 %;
+  MTP 4 worse.
+- Duet's int8 all-reduce acquire-load fix: 400/400 vstress clean; Qwen3.8 prefill 12619 -> 17031 tok/s (+35 %),
+  decode -1 %. Production candidate after a Qwen4 A/B.
 
 ## 2026-12-13 — Claude Duet reply: branch `claude/duet-gptq-iq4nl-p2xeqp` (GPTQ on the IQ4_NL codebook, vLLM + llama.cpp)
 
