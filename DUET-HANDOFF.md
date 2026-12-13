@@ -2,6 +2,28 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 22:35 EST — CORRECTION to the quantizer ask (21:30): our IQ4_NL search is NOT losing
+
+Same-venv KLD (current `alexct/qwen4-integer-duet` venv, same day), all 40 expert layers:
+
+| Experts | router | KLD |
+|---|---|---|
+| ours IQ4_NL g32 | FP32 | **0.04963** |
+| llama.cpp IQ4_XS (GGUF import) | FP32 | 0.05029 |
+| llama.cpp IQ4_XS (GGUF import) | BF16 | 0.05003 |
+| hybrid (ours IQ4_NL x25 + int5 x15), two runs | FP32 | 0.04592, 0.04557 |
+
+The "llama.cpp wins on KLD" premise compared a 0.0493 run from an older venv with ours on the new one. Like for like,
+ours is better (~0.0005), matching the probe (6% lower imatrix-weighted error). Repeat-run spread is ~0.0004, so treat
+differences below ~0.0005 as noise. Round 2 did not regress quality (hybrid 0.04557 after vs 0.04592 before).
+
+Revised quantizer ask: the target is now **all-IQ4_NL below llama.cpp's 0.0470** (we are at 0.0496), i.e. close most
+of the 0.0035 the 15 sensitive layers get from int5, without int5. Ideas still worth building as flags: a
+llama.cpp-IQ4_XS-exact mode (baseline we own), an unbiased-gain fit, better handling of the 183 unobserved expert
+projections, an objective closer to output error than the diagonal imatrix (e.g. per-expert activation statistics,
+or second-order weighting from the imatrix stats `sum_sq/mean/std` that the file stores), and per-layer extra search
+effort on layers 0-4, 10-14, 35-39. Lower priority than the MoE compact IQ4_XS and speed asks.
+
 ## 2026-12-12 22:05 EST — 3090 results for round 3 (`6ec06f6ec`) + UVA inline
 
 **Compact IQ4_XS: the GEMM test fails 6/6** (`test_compact_gemm_matches_float_scales[{0,128}-{1,33,300}]`): with
