@@ -150,7 +150,39 @@ def main():
         assert fb > 0 and e_gptq <= e_fb < e_direct * 1.02
 
         check_gguf(d, snap, tc)
+        check_builder_hook(d, snap, tc)
     print("ALL QWEN4 GPTQ TESTS PASSED")
+
+
+def check_builder_hook(d, snap, tc):
+    """qwen4_iq4nl_ct.py --quantizer gptq-*: the CT quantize hook returns the cached codes and scales exactly, for
+    gate_proj / up_proj (split of the fused gate_up) and down_proj, in bf16 and in fp32 (xs) scale formats."""
+    import qwen4_iq4nl_ct as ct
+    base = ct.base
+    st = q.SafeTensorsMap(snap)
+    for cache, quantizer, scales in ((d / "c2", "gptq-own", "bf16"), (d / "g_xs", "gptq-ggml-xs", "fp32")):
+        args = Namespace(quantizer=quantizer, scales=scales, gptq_format=None, mode="all", steps=7, refit=2,
+                         from_gguf=None, imp_zero="keep", layer_mode=None, layer_effort=None, gain="lsq",
+                         imp_unobserved="ones", src_round="none", fma=False, w5_native_lsq=None, gptq_cache=cache)
+        base.q_rtn_ops = lambda path, torch_, device: (None, None)        # no q_rtn library here
+        ct.install_gptq(args, torch)
+        quant, _ = base.q_rtn_ops(None, torch, "cpu")
+        I = tc.moe_intermediate_size
+        for L in range(tc.num_hidden_layers):
+            res, _ = q.load_layer(cache, L)
+            gu = st.get(q.LAYER_PREFIX.format(L) + "mlp.experts.gate_up_proj")
+            dn = st.get(q.LAYER_PREFIX.format(L) + "mlp.experts.down_proj")
+            for e in (0, tc.num_experts - 1):
+                for proj, w, r, rows in (("gate_proj", gu[e, :I], res["gate_up"], slice(0, I)),
+                                         ("up_proj", gu[e, I:], res["gate_up"], slice(I, 2 * I)),
+                                         ("down_proj", dn[e], res["down"], slice(None))):
+                    ct.CUR.update(layer=L, projection=proj, expert=e)
+                    codes, sc = quant(w, 4, 32, None)
+                    assert torch.equal(codes.long() + 8, r.idx[e, rows].long())
+                    assert sc.dtype == (torch.float32 if scales == "fp32" else torch.bfloat16)
+                    assert torch.equal(sc.float(), r.scale[e, rows])
+        print(f"CT builder hook ({quantizer}, --scales {scales}, format {args.gptq_format}): cached codes and "
+              "scales returned exactly")
 
 
 def check_gguf(d, snap, tc):

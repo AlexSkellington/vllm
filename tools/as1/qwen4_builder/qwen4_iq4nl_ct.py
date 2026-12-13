@@ -24,7 +24,9 @@ scale per 32):
 --fma reproduces a llama.cpp build compiled with FMA contraction; --src-round f16 quantizes from F16-rounded
 weights (a GGUF converted with --outtype f16). --probe LAYER --verify-gguf GGUF compares the port's GGUF bytes with
 the GGUF's own expert tensors for all four combinations. --scales fp32 (with --from-gguf, ggml-xs or ggml-nl) keeps
-the exact fp32 scale instead of its BF16 rounding and writes observer "alexct_iq4xs" (5.0 bpw on disk)."""
+the exact fp32 scale instead of its BF16 rounding and writes observer "alexct_iq4xs" (5.0 bpw on disk).
+--quantizer gptq-own|gptq-ggml-xs|gptq-ggml-nl --gptq-cache DIR: GPTQ on the IQ4_NL codebook (tools/alexct_quant,
+calibrated by qwen4_gptq.py; missing cache layers are calibrated first when --calib-file is given)."""
 
 import argparse
 import math
@@ -564,6 +566,122 @@ def install_gguf(args, torch):
     base.report = report
 
 
+GPTQ = ("gptq-own", "gptq-ggml-xs", "gptq-ggml-nl")
+GPTQ_FORMATS = {"bf16": ("bf16",), "fp32": ("fp32", "fp16", "xs")}
+
+
+def gptq_defaults(args):
+    """Calibration settings for --quantizer gptq-*: served scale format from --scales and the search."""
+    name = args.quantizer.removeprefix("gptq-")
+    if args.gptq_format is None:
+        args.gptq_format = "bf16" if args.scales == "bf16" else {"ggml-xs": "xs", "ggml-nl": "fp16"}.get(name, "fp32")
+    if args.gptq_format not in GPTQ_FORMATS[args.scales]:
+        raise SystemExit(f"--gptq-format {args.gptq_format} does not match --scales {args.scales}: GPTQ compensates "
+                         "the error of the served value, so the cache must be made in the format the CT stores")
+    return name
+
+
+def run_gptq_calibration(args, rest, layers):
+    """Calibrate the layers missing from --gptq-cache (qwen4_gptq.py calibrate, same process)."""
+    import qwen4_gptq
+    q = argparse.ArgumentParser()
+    q.add_argument("snapshot", type=Path)
+    for opt in ("--imatrix", "--q-rtn", "--ple", "--write", "--device", "--native-lsq", "--quant-threads"):
+        q.add_argument(opt)
+    snapshot = q.parse_known_args(rest)[0].snapshot
+    cache = Path(args.gptq_cache)
+    missing = [L for L in layers if not (cache / f"layer_{L:02d}.safetensors").is_file()]
+    if not missing:
+        return
+    if not args.calib_file:
+        raise SystemExit(f"--gptq-cache lacks layers {missing}: pass --calib-file to calibrate them now, or run "
+                         "qwen4_gptq.py calibrate first")
+    c = argparse.ArgumentParser()
+    qwen4_gptq.add_args(c)
+    a = c.parse_args([])
+    a.snapshot, a.cache = snapshot, cache
+    a.quantizer, a.format = args.quantizer, args.gptq_format
+    a.gptq_damp, a.gptq_blocksize, a.min_expert_tokens = args.gptq_damp, args.gptq_blocksize, args.min_expert_tokens
+    a.calib_tokens, a.seq_len, a.calib_file = args.calib_tokens, args.seq_len, args.calib_file
+    a.layers, a.imatrix, a.threads, a.resume = ",".join(map(str, layers)), args.gptq_imatrix, args.threads, True
+    a.steps, a.refit, a.fma = args.steps, args.refit, args.fma
+    qwen4_gptq.finish_args(a)
+    if a.imatrix:
+        with base.calibration(a.imatrix) as stats:
+            a.stats = stats
+            qwen4_gptq.calibrate(a)
+    else:
+        qwen4_gptq.calibrate(a)
+
+
+def install_gptq(args, torch):
+    """--quantizer gptq-*: expert codes/scales from the qwen4_gptq.py cache (GPTQ on the IQ4_NL codebook). Layers
+    missing from the cache use the same search without error compensation (--quantizer without gptq-)."""
+    import qwen4_gptq
+    args.gptq_quantizer = args.quantizer
+    args.quantizer = gptq_defaults(args)
+    install(args, torch)
+    installed_ops = base.q_rtn_ops
+    cache, used, missing, metas = {}, {}, set(), {}
+    fp32 = args.scales == "fp32"
+
+    def layer(L):
+        if L not in cache:
+            got = qwen4_gptq.load_layer(args.gptq_cache, L)
+            if got is not None:
+                res, meta = got
+                fmt = meta["run"]["format"]
+                if meta["run"]["quantizer"] != args.gptq_quantizer or fmt not in GPTQ_FORMATS[args.scales]:
+                    raise SystemExit(f"layer {L} cache is {meta['run']['quantizer']} / {fmt}, build asks "
+                                     f"{args.gptq_quantizer} with --scales {args.scales}")
+                metas[L] = {k: meta[k] for k in ("tokens_per_expert", "fallback_experts", "run")}
+                got = {p: (r.idx, r.scale) for p, r in res.items()}
+            while len(cache) >= 2:
+                cache.pop(next(iter(cache)))
+            cache[L] = got
+        return cache[L]
+
+    def q_rtn_ops(path, torch_, device):
+        own, pack = installed_ops(path, torch_, device)
+
+        def quant(t, bits, gs, imp):
+            L = CUR["layer"]
+            got = layer(L) if bits == 4 else None
+            if got is None:
+                if bits == 4:
+                    if fp32 and args.quantizer == "own":
+                        raise SystemExit(f"layer {L} is not in --gptq-cache and own has no exact fp32 fallback")
+                    missing.add(L)
+                return own(t, bits, gs, imp)
+            n, k = t.shape
+            I = got["down"][0].shape[-1]
+            e, proj = CUR["expert"], CUR["projection"]
+            idx, sc = got["down"] if proj == "down_proj" else got["gate_up"]
+            rows = slice(0, n) if proj != "up_proj" else slice(I, I + n)
+            idx, exact = idx[e, rows], sc[e, rows]
+            assert idx.shape == (n, k), (L, proj, idx.shape, t.shape)
+            sc = exact if fp32 else exact.to(torch.bfloat16)
+            assert torch.equal(sc.float(), exact), "cached scale not exact in the output format"
+            used[L] = used.get(L, 0) + 1
+            return (idx.long() - 8).to(torch.int8), sc
+
+        return quant, pack
+
+    base.q_rtn_ops = q_rtn_ops
+    orig_report = base.report
+
+    def report(index, routed, ple):
+        r = orig_report(index, routed, ple)
+        r["routed_experts"]["gptq"] = {
+            "quantizer": args.gptq_quantizer, "cache": str(args.gptq_cache), "scale_format": args.gptq_format,
+            "layers_from_cache": sorted(used), "iq4_layers_without_cache": sorted(missing),
+            "per_layer": {str(L): metas[L] for L in sorted(metas)},
+            "core": "tools/alexct_quant (GPTQ on the IQ4_NL codebook), calibration tools/as1/qwen4_builder/qwen4_gptq.py"}
+        return r
+
+    base.report = report
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--from-gguf", type=Path, help="take expert codes/scales from this llama.cpp IQ4_XS/IQ4_NL GGUF")
@@ -573,7 +691,7 @@ def main():
     p.add_argument("--probe", type=int)
     p.add_argument("--probe-experts", type=int, default=8)
     p.add_argument("--mode", choices=("all", "hybrid"), default="hybrid")
-    p.add_argument("--quantizer", choices=QUANTIZERS, default="own",
+    p.add_argument("--quantizer", choices=QUANTIZERS + GPTQ, default="own",
                    help="expert quantizer, see make_quantizer (ggml-xs / ggml-nl: bit-exact llama.cpp port)")
     p.add_argument("--gain", choices=GAINS, default="lsq",
                    help="scale gain with codes fixed: lsq (as searched), unbiased-block, unbiased-row")
@@ -597,12 +715,28 @@ def main():
                         "--gain lsq")
     p.add_argument("--verify-gguf", type=Path, help="with --probe: byte-compare the ggml port with this GGUF")
     p.add_argument("--w5-native-lsq", type=Path, help="AVX2 LSQ library for the int5 g128 layers (hybrid)")
+    g = p.add_argument_group("GPTQ (--quantizer gptq-own|gptq-ggml-xs|gptq-ggml-nl; see qwen4_gptq.py)")
+    g.add_argument("--gptq-cache", type=Path, help="per-layer GPTQ results (made here or by qwen4_gptq.py calibrate)")
+    g.add_argument("--gptq-format", choices=("bf16", "fp32", "fp16", "xs"),
+                   help="served scale format the cache is made in (default: bf16 for --scales bf16; for fp32: xs "
+                        "with ggml-xs, fp16 with ggml-nl, fp32 with own)")
+    g.add_argument("--gptq-damp", type=float, default=0.01)
+    g.add_argument("--gptq-blocksize", type=int, default=256)
+    g.add_argument("--gptq-layers", help="layers to calibrate (default: every IQ4 layer of --mode)")
+    g.add_argument("--gptq-imatrix", type=Path, help="pinned imatrix for experts below --min-expert-tokens")
+    g.add_argument("--calib-file", action="append", help="calibration text / token ids for missing cache layers")
+    g.add_argument("--calib-tokens", type=int, default=128 * 2048)
+    g.add_argument("--seq-len", type=int, default=2048)
+    g.add_argument("--min-expert-tokens", type=int, default=None, help="default K (2048 gate/up, 512 down)")
     args, rest = p.parse_known_args()
     if args.imp_zero is None:
         args.imp_zero = "floor" if args.quantizer == "own" else "keep"
     modes = parse_layer_modes(args.layer_mode)         # fail fast on a bad spec
     parse_layer_efforts(args.layer_effort)
-    if args.scales == "fp32" and args.from_gguf is None and any(
+    gptq = args.quantizer in GPTQ
+    if gptq and (args.gptq_cache is None or args.from_gguf is not None or args.probe is not None):
+        p.error("--quantizer gptq-* needs --gptq-cache and does not combine with --from-gguf or --probe")
+    if args.scales == "fp32" and args.from_gguf is None and not gptq and any(
             q not in ("ggml-xs", "ggml-nl") or (g or args.gain) != "lsq"
             for q, g in [(args.quantizer, None), *modes.values()]):
         p.error("--scales fp32 keeps llama.cpp's exact scales: use --quantizer/--layer-mode ggml-xs|ggml-nl, --gain lsq")
@@ -622,6 +756,11 @@ def main():
         return probe(args, torch)
     if args.from_gguf is not None:
         install_gguf(args, torch)
+    elif gptq:
+        gptq_defaults(args)
+        iq4_layers = [L for L in range(base.LAYERS) if args.mode == "all" or L not in base.W5]
+        run_gptq_calibration(args, rest, list(layer_ranges(args.gptq_layers)) if args.gptq_layers else iq4_layers)
+        install_gptq(args, torch)
     else:
         install(args, torch)
     sys.argv = [sys.argv[0]] + rest
