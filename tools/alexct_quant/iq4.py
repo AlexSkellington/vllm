@@ -179,7 +179,12 @@ class GgmlXsChooser(Chooser):
     def group(self, state, j, x_span, imp_span):
         d, dh, idv = state["d"], state["dh"], state["idv"]
         if j > 0 and self.research:
-            bs = self._search(x_span, imp_span)[:, j]
+            xs = x_span.contiguous()
+            sigma2 = (xs * xs).sum(-1) * (2.0 / g.QK_K)          # the super-block's sigma2, current weights
+            cols = slice(j * g.BLOCK, (j + 1) * g.BLOCK)
+            bs, _ = g.block_search(xs[:, cols].contiguous(), imp_span[:, cols].contiguous(), self.ntry, g.BLOCK,
+                                   self.fma, sigma2=sigma2)
+            bs = bs[:, 0]
             lf = g.fma32(idv, bs, torch.full_like(bs, g._MAGIC)) - g._MAGIC if self.fma else torch.round(idv * bs)
             state["l"][:, j] = lf.clamp(-32, 31).to(torch.int32)
         l = state["l"][:, j]
