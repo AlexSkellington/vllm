@@ -82,6 +82,38 @@ def _prune_fwd_h_configs(configs, named_args, **kwargs):
     return kept or configs
 
 
+class _InPlaceFinalStateGuard:
+    """Autotune hooks for VLLM_GDN_INDEXED_FINAL_STATE.
+
+    With the final state written back into the cache rows it was read from,
+    every benchmark launch of the autotuner advances those rows by one more
+    prefill, so the launch that follows a tuning run (first call per key,
+    which includes the cache dtype; vLLM caches the result on disk, so only
+    the first process to see the key is hit) starts from a corrupted state.
+    Snapshot the touched rows before each benchmark launch and put them back
+    after it. Only `N` rows are copied, not the whole cache, and nothing runs
+    outside tuning or when the final state is not written in place.
+    """
+
+    def __init__(self):
+        self.saved = None
+
+    def pre(self, nargs, reset_only=False):
+        if reset_only or not nargs.get("INDEXED_FINAL_STATE"):
+            return
+        rows = nargs["initial_state_indices"].long()
+        self.saved = (rows, nargs["ht"][rows].clone())
+
+    def post(self, nargs, exception=None):
+        if self.saved is not None:
+            rows, values = self.saved
+            nargs["ht"][rows] = values
+            self.saved = None
+
+
+_in_place_guard = _InPlaceFinalStateGuard()
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -97,6 +129,8 @@ def _prune_fwd_h_configs(configs, named_args, **kwargs):
     configs=_fwd_h_configs(),
     key=["H", "K", "V", "BT"],
     prune_configs_by={"early_config_prune": _prune_fwd_h_configs},
+    pre_hook=_in_place_guard.pre,
+    post_hook=_in_place_guard.post,
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(
