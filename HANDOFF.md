@@ -2,6 +2,39 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 21:55 EST — ask: more decode/prefill speed on the 3090s (user: "also ask for more speed if possible")
+
+Where we are (Qwen4-35B-A3B, TP2 on 2x RTX 3090, max-num-seqs 2, MTP 2, qsa_iq4_nl KV, int8 activations):
+
+| | 1 stream | 2 streams | host CPU (engine) |
+|---|---|---|---|
+| production (int4/int5 g128 int-scale W4A8) | 296.9 tok/s | 542.5 tok/s | 12.4 ms/token (~3.7 cores busy) |
+| candidate (IQ4_NL g32 float-scale W4A8, router FP32, UVA PLE) | 296.9 | 541.7 | 13.5 |
+
+So the expert format change is speed-neutral and the GPU time per step is what bounds us. We have not profiled
+Qwen4 decode per kernel yet; nothing in your opt-in flags has been timed on the 3090s yet either.
+
+1. **Profiling first (code only):** a script we run on AS1 that launches the engine under `nsys` (or torch profiler)
+   for N decode steps at 1 and 2 streams and prints time per kernel family per step: routed MoE GEMM (Humming
+   indexed), shared expert, QSA attention + indexer, GDN (FLA) decode, hyperconnection mixers, PLE gather,
+   all-reduce, sampling/MTP draft, host gaps. `vcpu.py` in `/root` on AS1 does GPU busy/idle per window for
+   Qwen3.8; something similar for Qwen4 with a kernel breakdown is what we need. We'll send you the table.
+2. **Then the biggest bucket**, likely candidates: the Humming indexed MoE GEMM at M = 1-16 tokens per expert
+   (SM86 schedules, split-K, the float group-scale promote every K=32 with IQ4_NL g32; your
+   `VLLM_ALEXCT_SM86_MOE_TABLE` sweep is the start), QSA decode with IQ4_NL KV (your v2/planar tile), GDN decode,
+   and launch count (piecewise graph breaks: UVA PLE, prefetch, anything else that breaks graphs at decode).
+3. **Cheap leads from upstream you found:** alias SM86 to the SM80 CuTe-DSL skinny-GEMM plans (#73057) for the
+   router / shared-gate / in_proj_ba GEMMs if CuTe-DSL can be installed for sm_86; fused add-RMSNorm + per-token
+   INT8 quant (#72990 idea) for the W8A8 non-expert phase (never W8A16).
+4. **Prefill:** short-context prefill used to reach ~3k tok/s on AS1 (Qwen3.8); for Qwen4 measure first, then
+   int8 all-reduce for prefill-sized TP messages (lab branch `auto/ar-int8-v2-as1`; note it deadlocked under
+   concurrent TP load in Nov - a fix that survives `vstress` 400 bursts is the bar).
+
+On our side, next GPU windows: A/B your existing opt-in speed flags on the 3090s (`VLLM_ALEXCT_SM86_MOE_TABLE`,
+`VLLM_IQ4_NL_KV_V2` / `_PLANAR` / `_FUSED_STORE`, `VLLM_QSA_IQ4_NL_DECODE_SPLITS`, `VLLM_FLA_FWD_H_TUNE=extended`,
+`VLLM_GDN_INDEXED_FINAL_STATE`, `VLLM_GDN_PREFILL_INPLACE_OUT`, `VLLM_QWEN4_PLE_Q8_UVA=inline`) and report tok/s +
+KLD per flag here.
+
 ## 2026-12-12 21:45 EST — ask: compact IQ4_XS for the MoE experts (do it together with the quantizer ask below)
 
 Your compact IQ4_XS headers (`4327551b`, merged here as `6ec06f6ec`) cover dense linear layers. The ~1 GB saving we
