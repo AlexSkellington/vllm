@@ -40,6 +40,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
     Qwen4ExpPLEUnquantizedEmbeddingMethod,
+    _registered_host_table,
 )
 from ..common.ops.ple import ple_ngram_ids
 from .host_staged_embedding import (
@@ -219,7 +220,9 @@ class _Qwen4Q8SidecarRows:
     _q8_weight: torch.Tensor | None
 
     def validate_weight_reload(self) -> None:
-        raise RuntimeError("Reloading Qwen4 host Q8_0 weights requires a worker restart.")
+        raise RuntimeError(
+            "Reloading Qwen4 host Q8_0 weights requires a worker restart."
+        )
 
     def _load_q8_rows(self, *, pin_memory: bool) -> torch.Tensor:
         """Read, verify and return the packed rank-owned rows."""
@@ -247,13 +250,20 @@ class _Qwen4Q8SidecarRows:
         start = self.shard_indices.org_vocab_start_index
         end = self.shard_indices.org_vocab_end_index
         # Private anonymous CPU RAM. File mappings are only used during loading.
-        # Pinned rows let the GPU gather them directly through UVA.
-        packed = torch.empty(
-            (end - start, row_bytes),
-            dtype=torch.uint8,
-            device="cpu",
-            pin_memory=pin_memory,
+        # Pinned rows let the GPU gather them directly through UVA; pin them at
+        # their exact size, since torch's pinned allocator rounds up to 2^n.
+        packed = (
+            _registered_host_table(end - start, row_bytes, torch.uint8)
+            if pin_memory
+            else None
         )
+        if packed is None:
+            packed = torch.empty(
+                (end - start, row_bytes),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=pin_memory,
+            )
         cursor = start
         rows_per_shard = (total_rows + self._SHARD_COUNT - 1) // self._SHARD_COUNT
         for index, shard in enumerate(shards):
@@ -279,7 +289,9 @@ class _Qwen4Q8SidecarRows:
                 with mmap.mmap(file.fileno(), size, access=mmap.ACCESS_COPY) as mapped:
                     if hashlib.sha256(mapped).hexdigest() != shard["sha256"]:
                         raise ValueError(f"Q8_0 PLE checksum mismatch for {shard_path}")
-                    rows = torch.frombuffer(mapped, dtype=torch.uint8).view(-1, row_bytes)
+                    rows = torch.frombuffer(mapped, dtype=torch.uint8).view(
+                        -1, row_bytes
+                    )
                     packed[lo - start : hi - start].copy_(
                         rows[lo - row_start : hi - row_start]
                     )
