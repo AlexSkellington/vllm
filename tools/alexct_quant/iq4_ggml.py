@@ -68,11 +68,12 @@ def _seq_sum_products(acc, a, b, fma):
     return acc
 
 
-def block_search(x, qw, ntry=7, sigma_block=QK_K, fma=False, chunk=4096):
+def block_search(x, qw, ntry=7, sigma_block=QK_K, fma=False, chunk=4096, sigma2=None):
     """Per-32 scale search of quantize_row_iq4_nl_impl. x: [R, K] float32 rows (K % sigma_block == 0); qw: [K] or
     [R, K] importance or None (no imatrix: weight = x^2). sigma_block: the super-block over which sigma2 is taken
     (256 for IQ4_XS, 32 for IQ4_NL). Returns float32 [R, K/32] block scales (0 for |x| < 1e-15 blocks) and the
-    per-element weights [R, K] used by the search."""
+    per-element weights [R, K] used by the search. sigma2 [R * K / sigma_block], if given, replaces the computed
+    2 * sum(x^2) / sigma_block (GPTQ re-searches one 32-group with its super-block's sigma2)."""
     R, K = x.shape
     assert K % sigma_block == 0 and sigma_block % BLOCK == 0
     vals, mid = _consts(x.device)
@@ -89,14 +90,17 @@ def block_search(x, qw, ntry=7, sigma_block=QK_K, fma=False, chunk=4096):
     for s0 in range(0, nsb, chunk):
         xc = xs[s0:s0 + chunk]
         B = xc.shape[0]
-        xt = xc.t().contiguous()
-        sigma2 = torch.zeros(B, dtype=_F32, device=x.device)
-        sigma2 = _seq_sum_products(sigma2, xt, xt, False)    # GCC vectorizes x*x first: never contracted
-        sigma2 = sigma2 * (2.0 / sigma_block)                # 2.f/256 and 2.f/32 are exact
+        if sigma2 is None:
+            xt = xc.t().contiguous()
+            s2c = torch.zeros(B, dtype=_F32, device=x.device)
+            s2c = _seq_sum_products(s2c, xt, xt, False)      # GCC vectorizes x*x first: never contracted
+            s2c = s2c * (2.0 / sigma_block)                  # 2.f/256 and 2.f/32 are exact
+        else:
+            s2c = sigma2[s0:s0 + chunk].to(_F32)
         xb = xc.view(B, nb, BLOCK)
         if qw is not None:
             q = qw[s0:s0 + chunk].view(B, nb, BLOCK)
-            s2 = sigma2.view(B, 1, 1).expand(B, nb, BLOCK)
+            s2 = s2c.view(B, 1, 1).expand(B, nb, BLOCK)
             inner = fma32(xb, xb, s2) if fma else s2 + xb * xb
             w = q * torch.sqrt(inner.double()).float()       # torch's float32 sqrt is not correctly rounded
         else:
