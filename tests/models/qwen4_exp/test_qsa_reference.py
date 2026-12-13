@@ -50,6 +50,16 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
+# The QSA indexer's FP8 E4M3 Triton kernels need fp8e4nv, which Triton has only
+# on SM89+; production rejects indexer_kv_dtype='fp8' below that (qsa_indexer.py).
+# Main-attention FP8 KV is different: it runs below SM89 on raw uint8 storage.
+FP8_INDEXER = pytest.param(
+    torch.float8_e4m3fn,
+    marks=pytest.mark.skipif(
+        not current_platform.has_device_capability(89),
+        reason="FP8 E4M3 indexer kernels need SM89+ (no Triton fp8e4nv below)",
+    ),
+)
 requires_triton_nvfp4 = pytest.mark.skipif(
     not current_platform.has_device_capability(110),
     reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
@@ -1785,7 +1795,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
         (4, 33),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8_INDEXER])
 def test_qsa_decode_selection_correctness(
     decode_query_len: int, num_requests: int, dtype: torch.dtype
 ) -> None:
@@ -1883,7 +1893,7 @@ def test_qsa_decode_selection_correctness(
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8_INDEXER])
 @pytest.mark.parametrize("seq_len_slack", [0, 1792])
 @pytest.mark.parametrize("force_chunk", [False, True])
 @pytest.mark.parametrize(
@@ -2164,13 +2174,20 @@ def test_qsa_sparse_paged_attention_correctness(
     else:
         k_scale, v_scale = 1.0, 1.0
 
+    kernel_k_cache, kernel_v_cache = k_cache, v_cache
+    if kv != "bf16" and not current_platform.has_device_capability(89):
+        # As in the layer: below SM89 the FP8 cache is handed over as its raw
+        # uint8 storage (no Triton fp8e4nv), and the kernel decodes the bytes.
+        kernel_k_cache = k_cache.view(torch.uint8)
+        kernel_v_cache = v_cache.view(torch.uint8)
+
     actual = torch.full(q.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
     # Poisoned out buffer: the assert below fails if any actual row is left
     # unwritten, which is what lets the caller skip zero-filling it.
     qsa_ops.qsa_sparse_paged_attention(
         q,
-        k_cache,
-        v_cache,
+        kernel_k_cache,
+        kernel_v_cache,
         block_indices,
         block_table,
         token_to_req,

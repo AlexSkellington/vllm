@@ -24,6 +24,15 @@ requires_qsa_kernels = pytest.mark.skipif(
     not current_platform.is_cuda() or not HAS_TRITON,
     reason="QSA kernels require CUDA and Triton",
 )
+# The indexer's FP8 E4M3 Triton kernels need fp8e4nv, which Triton has only on
+# SM89+; production rejects indexer_kv_dtype='fp8' below that (qsa_indexer.py).
+FP8_INDEXER = pytest.param(
+    torch.float8_e4m3fn,
+    marks=pytest.mark.skipif(
+        not current_platform.has_device_capability(89),
+        reason="FP8 E4M3 indexer kernels need SM89+ (no Triton fp8e4nv below)",
+    ),
+)
 
 HQ, D = 4, 128
 CR = 4
@@ -159,7 +168,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, FP8_INDEXER])
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
