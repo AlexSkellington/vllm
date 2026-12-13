@@ -2,6 +2,95 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-handoff-fixes-t2rggy`
+
+Branch is `alexct/qwen4-integer-duet` (479f0d05) plus 8 commits (items 1-6, two upstream cherry-picks) and this note. Nothing was run on a GPU here:
+Triton kernels ran in the CPU interpreter (TF32 truncation modelled) and were compiled offline for sm_86.
+
+| Ask | Result | Commit |
+|---|---|---|
+| 1. INT4 KV `half` failure | Fixed. `half` was right; the default `tf32` mode had the bias | `1adf0c30` |
+| 2. Flaky bf16 GDN final-state test | Cause found and fixed; test now deterministic | `111194bd` |
+| 3. UVA PLE extra host CPU | Answered; opt-in fix `VLLM_QWEN4_PLE_Q8_UVA=inline`; port note | `a38308a1` |
+| 4. Upstream PR review | Table below; #59848 and #73459 cherry-picked | `e6ed1cae`, `a60fd2f4`, `29308980` |
+| 5. Compact IQ4_XS scales | Partial: codec, decode kernel, exact tests. Mainloop decode not done | `c3bebf25` |
+| 6. `alexct_bin1` routing | Done for linear layers; MoE experts not routed | `10c30112` |
+
+**1. INT4 KV dot modes (`1adf0c30`).** P.V subtracts the V zero-point term `sum(P * zp)` after the dot. In `tf32` the
+MMA truncates P to TF32 while the correction used exact fp32 P; the inverse RHT folds that per-row constant into
+output dim 0, which is exactly the 16 elements at `(*, h, 0)`. Fix: round P to TF32 once and feed both terms the same
+P. `half`/`int8` were already consistent. New `test_int4_attention_no_dim0_bias` checks every mode at dim 0. sm_86:
+128 regs, 0 spills (unchanged). Production default is `tf32`, so this removes a ~1%-of-|v| offset from one channel
+per head; worth a KLD rerun with INT4 KV.
+
+**2. GDN in-place final state (`111194bd`).** The autotune key includes tensor dtypes, so the in-place call (bf16
+cache as `ht`) tunes apart from the fp32 reference. On a cold key the autotuner benchmarks the in-place kernel several
+times and each launch advances the state rows. With `TRITON_CACHE_AUTOTUNING=1` later processes hit the disk cache
+and pass, hence "flaky". Same risk in serving on the first step that tunes. Fix: autotune pre/post hooks snapshot and
+restore the indexed rows during benchmarking only. Test: zero-padded rows for every dtype, no write past a row, and a
+`retune` case that forces the benchmark path. CPU: old kernel fails 3 of 4 final-state cases, new passes 10/10.
+
+**3. UVA PLE host CPU (`a38308a1`).** Your numbers are a near-constant cost per step (+0.95 ms at 1 stream,
++0.8 ms per step at 2), not per-token work. Qwen4Exp defaults to breakable CUDA graphs on CUDA, and the pinned
+prefetch path wraps `start_prefetch` and `_finalize_prefetch` in `eager_break_during_capture` (the side-stream fork
+and join cannot cross graph segments). So in piecewise graphs each PLE layer adds two Python calls, two extra graph
+launches and an eager ETP all-reduce every step. In FULL graphs both are captured and cost no host time; check which
+mode decode runs in with `VLLM_LOGGING_LEVEL=DEBUG` (lines "Captured breakable cudagraph for ..."). Opt-in fix:
+`VLLM_QWEN4_PLE_Q8_UVA=inline` keeps the pinned Q8_0 table and kernel but looks rows up on the compute stream inside
+the layer's graph (no breaks, no side-stream overlap). `=1` is unchanged. Host-buffer requirements for the llama.cpp
+port (pinned and mapped, 136-byte rows, 1-byte alignment, no per-step host work) and the vLLM-only parts are in
+`docs/features/lab_qwen4_ple_q8.md`.
+Found on the way (`29308980`): `torch.empty(..., pin_memory=True)` rounds pinned allocations up to a power of two,
+so the 10,880,243,712-byte rank table was locking 16 GiB, about 6.3 GB (5.9 GiB) more per rank than needed (the commit
+message says 5.9 GB; it is GiB). It now uses the exact-size `cudaHostRegister` helper from #59848, falling back to
+`pin_memory=True`.
+
+**4. Upstream PRs** (diff of each PR head against its merge base, applied to this branch):
+
+| PR | Applies? | Reaches SM86? | Effect for you | Action |
+|---|---|---|---|---|
+| #59848 exact-size pinned PLE | Clean | Yes (host side) | Stops 2^n rounding of pinned PLE tables | Cherry-picked; also used for Q8 table |
+| #72685 prompt embeds via UVA | Clean | Yes | Only with prompt-embeds input; touches scheduler and engine core | Skipped |
+| #69406 platform UVA views | Conflict in `platforms/xpu.py` | n/a | Refactor, no change on CUDA | Skipped |
+| #73459 Qwen4Exp NVFP4 KV on SM80/86 | Clean | Yes (its purpose) | NVFP4 QSA KV option on 3090s | Cherry-picked; E4M3 rounding checked bit-exact on CPU (2M scales) |
+| #73057 CuTe-DSL skinny GEMM SM80 | Clean | No: plans keyed on capability (8,0); 3090 is (8,6) | BF16 router, shared-gate, in_proj_ba GEMMs | Skipped; to try, alias (8,6) to the SM80 plans (needs CuTe-DSL installed) |
+| #72990 fused add-RMSNorm + INT8 quant | No: `int8/cutlass.py` missing here | Qwen3.5 only | Idea ports to Qwen4 W8A8 layers | Skipped |
+| #69180 GDN ReplaySSM spec decode | Conflicts in 5 files incl. Qwen4 MTP | Yes | Only with MTP speculative decode | Skipped |
+| #52962 INT8/FP8 SSM cache | Conflict in `.buildkite` only | No: Mamba2 mixer only, not Qwen4's GDN | None for Qwen4 | Skipped |
+
+**5. Compact IQ4_XS (`c3bebf25`, partial).** `vllm/model_executor/layers/quantization/utils/humming/alexct_iq4xs.py`:
+GGUF IQ4_XS rows split into Humming-packed codes (same packing as `alexct_iq4nl`) plus one 8-byte header per 256
+weights (fp16 d, scales_h, scales_l, i.e. the GGUF block minus codes, one aligned 64-bit load): 4.25 bpw. Exact fp32
+group-scale decode in torch and as a Triton kernel (sm_86: 20 regs, no spills), and an encoder for non-GGUF scales.
+`tests/quantization/test_alexct_iq4xs.py` matches a literal port of `dequantize_row_iq4_xs` and
+`tools/as1/convert_iq4_tensor.py` bit for bit. Note: today's scheme stores scales as `params_dtype` (bf16), but
+`d * (ls - 32)` needs up to 17 mantissa bits, so current IQ4_XS layers are not exact to llama.cpp.
+Left to do, needing the Humming source (only the overlay headers are in this repo):
+1. Humming tensor transform for a header tensor `[N, K/256]` of 64-bit words, loaded once per 8 scale groups.
+2. In `mainloop_arith.cuh`, at the `should_apply_bs` decode (float-accumulate branch beside `dequant_scale_float32`),
+   expand a header to 8 fp32 scales: `d * (((lo >> 4g) & 15 | ((hi >> 2g) & 3) << 4) - 32)`, as in
+   `_alexct_iq4xs_scales_kernel`.
+3. Loader: `alexct_iq4xs` layers carry `weight_packed` plus `weight_iq4xs_header` (uint8 `[N, K/256, 8]`) instead of
+   `weight_scale`; K shards must be multiples of 256. Linear and MoE schemes both.
+4. Until 1-2 exist: expanding headers to fp32 scales at load would at least make IQ4_XS exact (no memory saving).
+
+**6. `alexct_bin1` (`10c30112`).** Observer `alexct_bin1` now maps to the `alexct_bin1` codebook; both packed-int
+schemes take the index type from `LAB_CODEBOOK_TYPES` (`uint1b1`, pack factor 32) and route W1A16 or W1A8 to Humming.
+The compressed-tensors MoE methods still accept only 4 and 8 bits, so 1-bit experts are not routed.
+
+### What to run on the 3090s
+
+```bash
+pytest -q tests/quantization/test_per_token_kv_cache.py -k int4
+pytest -q tests/kernels/fla/test_lab_gdn_indexed_prefill.py
+pytest -q tests/quantization/test_alexct_iq4xs.py
+pytest -q tests/models/qwen4_exp/test_ple.py tests/models/qwen4_exp/test_qsa_prepare.py tests/models/qwen4_exp/test_qsa_reference.py
+```
+
+Then, with the Q8 sidecar: an A B B A of `VLLM_QWEN4_PLE_Q8_UVA=1` vs `=inline` (tok/s and engine CPU ms/token at 1 and
+2 streams), host RAM per rank with the exact-size pin (`free -g` against the previous build), and a KLD rerun with
+INT4 KV (default `tf32` mode).
+
 ## 2026-12-12 19:05 EST — UVA PLE speed/CPU A/B (A B B A)
 
 | | noUVA | UVA | delta |
