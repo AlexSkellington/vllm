@@ -548,6 +548,24 @@ def stage_moe_weights_for_humming(
     return scale_name
 
 
+def humming_moe_input_schema(
+    layer: "RoutedExperts", allow_fallback: bool = True
+) -> tuple[Any, bool]:
+    """Input schema of a MoE layer from VLLM_HUMMING_INPUT_QUANT_CONFIG, and
+    whether it may fall back."""
+    from vllm.utils.humming import HummingInputSchema
+
+    input_quant_config = (envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or {}).copy()
+    if humming_is_layer_skipped(input_quant_config, layer.layer_name):
+        return HummingInputSchema(), allow_fallback
+    # TODO: read input_quant_config from quant_config
+    input_quant_config = humming_schema.resolve_humming_layer_config(
+        input_quant_config, layer.layer_name
+    )
+    allow_fallback = input_quant_config.pop("allow_fallback", False)
+    return HummingInputSchema.from_config(input_quant_config), allow_fallback
+
+
 def convert_to_humming_moe_kernel_format(
     layer: "RoutedExperts",
     quant_config: dict | None = None,
@@ -597,24 +615,15 @@ def convert_to_humming_moe_kernel_format(
                 "Must provide either weight_schema/input_schema or quant_config"
             )
 
-        from vllm.utils.humming import BaseWeightSchema, HummingInputSchema
+        from vllm.utils.humming import BaseWeightSchema
 
         if weight_schema is None:
             weight_schema = BaseWeightSchema.from_config(quant_config)
 
         if input_schema is None:
-            input_quant_config = (envs.VLLM_HUMMING_INPUT_QUANT_CONFIG or {}).copy()
-            if humming_is_layer_skipped(input_quant_config, layer.layer_name):
-                input_schema = HummingInputSchema()
-            else:
-                # TODO: read input_quant_config from quant_config
-                input_quant_config = humming_schema.resolve_humming_layer_config(
-                    input_quant_config, layer.layer_name
-                )
-                allow_input_schema_fallback = input_quant_config.pop(
-                    "allow_fallback", False
-                )
-                input_schema = HummingInputSchema.from_config(input_quant_config)
+            input_schema, allow_input_schema_fallback = humming_moe_input_schema(
+                layer, allow_input_schema_fallback
+            )
 
     # Build sublayer configs from layer properties if not provided
     if sublayer_configs is None:

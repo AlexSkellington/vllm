@@ -31,6 +31,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     WNA16_SUPPORTED_TYPES_MAP,
     WNA16_ZP_SUPPORTED_TYPES_MAP,
 )
+from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (
+    alexct_iq4xs_compact_enabled,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     check_moe_marlin_supports_config,
 )
@@ -65,6 +68,16 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
         # encoding for that, as in CompressedTensorsWNA16 and siblings.
         self.group_size = (
             -1 if weight_quant.group_size is None else weight_quant.group_size
+        )
+        # Alex_C.T: exact (fp32) IQ4_XS scales for VLLM_ALEXCT_IQ4XS=compact.
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+            _LAB_IQ4XS_OBSERVERS,
+        )
+
+        self.iq4xs_scales = (
+            weight_quant.observer in _LAB_IQ4XS_OBSERVERS
+            and self.group_size == 32
+            and alexct_iq4xs_compact_enabled()
         )
 
         # Extract quant_type and create weight key for oracle selection
@@ -269,6 +282,8 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
 
         layer.num_groups_w13 = num_groups_w13
         layer.num_groups_w2 = num_groups_w2
+        layer._alexct_iq4xs = self.iq4xs_scales
+        scale_dtype = torch.float32 if self.iq4xs_scales else params_dtype
 
         w13_scale = torch.nn.Parameter(
             torch.ones(
@@ -279,7 +294,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                     num_groups_w13=num_groups_w13,
                 ),
-                dtype=params_dtype,
+                dtype=scale_dtype,
             ),
             requires_grad=False,
         )
@@ -295,7 +310,7 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
                     intermediate_size_per_partition,
                     num_groups_w2=num_groups_w2,
                 ),
-                dtype=params_dtype,
+                dtype=scale_dtype,
             ),
             requires_grad=False,
         )
