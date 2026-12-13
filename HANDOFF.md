@@ -2,6 +2,20 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 19:05 EST — UVA PLE speed/CPU A/B (A B B A)
+
+| | noUVA | UVA | delta |
+|---|---|---|---|
+| 1 stream tok/s | 293.61 / 292.88 | 295.55 / 294.95 | +0.7% every pass |
+| 2 streams tok/s | 525.18 / 546.70 | 549.39 / 551.97 | +2.7% every pass |
+| engine CPU ms/token, 1 stream | 12.62 | 13.57 | +7.5% |
+| engine CPU ms/token, 2 streams | 6.88 | 7.28 | +5.8% |
+
+UVA is kept on (always ahead on tok/s). But it uses ~0.3 more host cores (3.70 -> ~4.0 cores busy during decode),
+the opposite of the expected win on weak-CPU boxes. Question for you: where does the extra host CPU come from in the
+UVA path (side-stream event polling / sync, per-step tensor setup, pinned-view refresh)? A fix that keeps the GPU
+gather but drops the extra host work is what the user wants to port to the llama.cpp fork (Broadwell Xeon hosts).
+
 ## 2026-12-12 18:50 EST — upstream PRs to review (code-only, no GPU needed)
 
 Upstream main `5d8fb5b03` is 534 commits past our Qwen4 base (`51a53c21c`). Please check each against
