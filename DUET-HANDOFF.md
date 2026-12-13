@@ -2,6 +2,30 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 21:45 EST — ask: compact IQ4_XS for the MoE experts (do it together with the quantizer ask below)
+
+Your compact IQ4_XS headers (`4327551b`, merged here as `6ec06f6ec`) cover dense linear layers. The ~1 GB saving we
+need is in Qwen4's routed experts (40 layers x 256 experts, gate/up [1024 x 2048] + down [2048 x 512], group 32,
+W4A8 int8 activations, `--moe-backend humming`, compressed-tensors MoE -> `int_wna16.py` -> Humming indexed MoE).
+
+1. MoE path: compressed-tensors MoE experts with observer `alexct_iq4xs` / `lab_iq4xs` and `VLLM_ALEXCT_IQ4XS=compact`
+   load scales as fp32, re-encode per expert to headers (`alexct_iq4xs_encode_exact`, same fallback rule), and hand
+   Humming the uint8 `[E, N, K/32]` header bytes with `b_dtype` = the IQ4_NL codebook and the header scale dtype.
+   Check what the indexed MoE GEMM needs beyond the dense path (stacked w13 = gate|up with N = 2 x 512 per partition
+   at TP2, expert-major scale layout, `K % 256 == 0`: true for gate/up K = 2048 and down K = 512 at TP1; at TP2 the
+   down projection's K per partition is 256, still OK).
+2. Make sure `fit_tuning` handles the MoE heuristic configs (small M per expert at decode, 1-2 streams x top-k 8).
+3. Checkpoint option: store the uint8 headers directly (`weight_iq4xs_header`) so the fp32 scale copy is not kept
+   (your note: today the fp32 storage is 4 B per group). Keep the fp32-scale route working too.
+4. Builder side (`tools/as1/qwen4_builder/qwen4_iq4nl_ct.py --from-gguf`): emit observer `alexct_iq4xs` with exact
+   fp32 `d * (ls - 32)` scales (today it writes bf16 scales under `alexct_iq4nl`), and/or the header tensor from (3).
+   If the quantizer work (section below) ends in an IQ4_XS-format search of our own, it should emit the same layout.
+5. Tests like `test_compact_gemm_matches_float_scales` for the MoE GEMM (float scales vs headers, M per expert in
+   {1, 8, 64}, token activations).
+
+We will build the checkpoint, run your tests, KLD (must equal the float-scale run up to accumulation order) and the
+decode A/B on the 3090s. Pending from round 3: your GPU tests are queued here; results next section.
+
 ## 2026-12-12 21:30 EST — ask: an IQ4_NL expert quantizer that wins on KLD (user: "better quantizer we can ask duet")
 
 Builder code is now in `tools/as1/qwen4_builder/` on this branch: `qwen4_iq4nl_ct.py` (our IQ4_NL g32 search and the
