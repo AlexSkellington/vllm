@@ -41,3 +41,40 @@ cuts the bytes read over PCIe from 256 to 136 per row. It needs the same
 UVA, the host-staged path is used as before.
 
     pytest -q tests/models/qwen4_exp/test_ple_q8_uva.py
+
+`VLLM_QWEN4_PLE_Q8_UVA=inline` uses the same pinned table but runs the lookup
+on the compute stream inside the layer's CUDA graph. The default prefetch
+path wraps its start and finish in eager breaks, so in piecewise (breakable)
+CUDA graphs each PLE layer adds two Python calls, two extra graph launches
+and an eager all-reduce every step. That is a fixed host cost per step, which
+fits the extra engine CPU measured with `=1` (about 0.95 ms per step at one
+stream and 0.8 ms per step at two). Inline mode removes it but gives up the
+overlap with the previous layer. In FULL CUDA graphs both modes are captured
+whole and differ only on the GPU side.
+
+## What the GPU gather needs from the host buffer
+
+The kernel (`_lookup_q8_0_ple_kernel`) is a plain gather and does not depend on
+vLLM. To reuse it elsewhere, for example in llama.cpp:
+
+- **Pinned and mapped.** The rows must be page-locked and mapped into the
+  device address space: `cudaHostAlloc(..., cudaHostAllocMapped)` or
+  `cudaHostRegister(..., cudaHostRegisterMapped)` on an existing buffer, then
+  `cudaHostGetDevicePointer`. With UVA (any 64-bit Linux CUDA) the device
+  pointer equals the host pointer. Registering an mmap of the file is not
+  enough on its own; pages must be resident and locked, so copy into anonymous
+  memory or lock the mapping first.
+- **Row layout.** One row per ID, rows back to back with no padding:
+  `dim / 32` GGML Q8_0 blocks of 34 bytes (fp16 scale, then 32 int8), so 136
+  bytes per 128-wide row. Row `i` starts at `i * 136`.
+- **Alignment.** None beyond 1 byte. Blocks are 34 bytes, so the fp16 scales
+  are only 2-byte aligned and rows are 8-byte aligned; the kernel reads bytes
+  and assembles the scale, which keeps PCIe reads to the row itself.
+- **No host work per step.** The GPU reads only the IDs it is given; the host
+  does not touch the table after setup, so the CPU cost is one kernel launch
+  per table and step.
+
+The vLLM-specific parts are the ETP sharding (each rank pins only its
+vocabulary range and writes zeros for rows it does not own, then the ranks
+all-reduce), the n-gram ID hashing, the side stream with its CUDA-graph
+breaks, and the sidecar manifest and checksum loader.
