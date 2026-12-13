@@ -19,6 +19,12 @@ Example (stop production first; ~10-20 min with compiles):
       --weights iq4nl:32 uint4:32 uint5:32 uint8:32 --activations int8 \\
       --tokens 1 2 4 8 --output /tmp/moe_sweep.jsonl \\
       --write-table /tmp/alexct_sm86_moe.json
+
+Pass --tp-size to sweep the per-rank expert shapes the server runs, and put
+the decode token counts of the server in --tokens (with N speculative tokens a
+step scores streams * (N + 1) tokens, e.g. 3 and 6 for MTP 2 at 1 and 2
+streams). Entries match on exact shapes; the server logs any MoE GEMM the
+table does not cover.
 """
 
 import argparse
@@ -386,6 +392,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hidden", type=int, default=2048)
     parser.add_argument("--moe-inter", type=int, default=512)
+    parser.add_argument(
+        "--tp-size", type=int, default=1, help="splits --moe-inter across ranks"
+    )
     parser.add_argument("--experts", type=int, default=256)
     parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--tokens", nargs="+", type=int, default=[1, 2, 4, 8])
@@ -424,9 +433,11 @@ def main():
             "sm_count": props.multi_processor_count,
             "entries": [],
         }
+    assert args.moe_inter % args.tp_size == 0, "--moe-inter must split evenly"
+    inter = args.moe_inter // args.tp_size
     shapes = {
-        "w13": (2 * args.moe_inter, args.hidden, args.top_k),
-        "w2": (args.hidden, args.moe_inter, 1),
+        "w13": (2 * inter, args.hidden, args.top_k),
+        "w2": (args.hidden, inter, 1),
     }
     with args.output.open("w") as out:
         for activation in args.activations:
