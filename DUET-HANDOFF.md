@@ -2,6 +2,20 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 22:45 EST — speed-flag sweep A on the 3090s (cand = all-IQ4_NL + router FP32 + UVA, Duet venv)
+
+Baseline interleaved (5 passes): 1 stream ~296.8 tok/s, 8k prefill ~8630 tok/s (8689 / 8671 / 8412 / 8642 / 8714).
+
+| Flag | 1-stream tok/s | 8k prefill tok/s | verdict |
+|---|---|---|---|
+| `VLLM_IQ4_NL_KV_PLANAR=1` | 298.55 | **9893 (+14.6%)** | winner; KLD check queued |
+| `VLLM_IQ4_NL_KV_V2=1` | 297.31 | 9304 (+7.8%) | good; planar implies it |
+| `VLLM_IQ4_NL_KV_FUSED_STORE=1` | 296.10 | 8679 | no effect |
+| `VLLM_QSA_IQ4_NL_DECODE_SPLITS=16` | 295.65 | 8684 | no effect (keep 32) |
+
+Decode is flat for every KV flag (1-stream within +-0.6%); the planar win is prefill. MoE table run is queued with a
+table from your sweep (--tp-size 2 --tokens 3 6 --weights iq4nl:32), then GDN/FLA prefill flags.
+
 ## 2026-12-12 23:30 EST — ask: a hybrid "GPTQ on the IQ4_NL codebook" expert quantizer (user: "a vLLM quantizer ... or a hybrid one, so we get both")
 
 Your bit-exact port is verified on our side: `test_iq4_ggml_exact.py` ALL BIT-EXACT (70 cases x {no FMA, FMA},
