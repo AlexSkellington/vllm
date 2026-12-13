@@ -12,7 +12,18 @@ exact size accounting) and swaps:
 Stored CT int4 code = index - 8 (pack adds 8, so the packed nibble is the codebook index).
 
 usage: same arguments as qwen4_routed_ct_native.py, plus --steps N --refit N --threads N; --probe LAYER runs the
-quantizer on one layer's experts and prints weighted error vs the production int4/int5 g128 LSQ quantizer."""
+quantizer on one layer's experts and prints weighted error vs the production int4/int5 g128 LSQ quantizer.
+
+Claude Duet 2026-12-13: --quantizer picks the expert quantizer (output format unchanged: IQ4_NL indices, one BF16
+scale per 32):
+  own      the search above (default, unchanged);
+  ggml-xs  bit-exact port of llama.cpp quantize_iq4_xs (iq4_ggml.py): 256-weight super-blocks, fp16 d, 6-bit
+           sub-scales, ntry=7, llama.cpp importance (in_sum2/count with zeros kept, all ones for unobserved experts);
+           the stored BF16 scale is bf16(fp16 d * (ls - 32)), i.e. the same tensors as --from-gguf;
+  ggml-nl  bit-exact port of llama.cpp quantize_iq4_nl (block 32, fp16 scale).
+--fma reproduces a llama.cpp build compiled with FMA contraction; --src-round f16 quantizes from F16-rounded
+weights (a GGUF converted with --outtype f16). --probe LAYER --verify-gguf GGUF compares the port's GGUF bytes with
+the GGUF's own expert tensors for all four combinations."""
 
 import argparse
 import math
@@ -23,7 +34,11 @@ from pathlib import Path
 
 LAB = Path("/var/lib/as1-qwen4-lab")
 sys.path.insert(0, str(LAB))
+sys.path.insert(1, str(Path(__file__).resolve().parent))
 import qwen4_routed_ct_native as base  # noqa: E402
+import iq4_ggml  # noqa: E402
+
+CUR = {}   # layer / projection / expert of the matrix being quantized (set by the importance hook)
 
 KV_IQ4NL = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
 GS = 32
@@ -80,6 +95,57 @@ def make_iq4nl_quantizer(torch, steps=7, refit=2):
     return quantize
 
 
+def read_importance(stats, layer, projection, expert, k):
+    """Raw imatrix row (float32 in_sum2) and count of one expert projection."""
+    import numpy as np
+    name = stats.base(layer, projection)
+    record = stats.descriptor(name + ".in_sum2", (k, base.EXPERTS))
+    stats.file.seek(stats.offset + record.offset + expert * k * 4)
+    return np.frombuffer(stats.read_exact(k * 4), dtype="<f4").astype(np.float32), stats.counts[name][expert]
+
+
+ORIG_IMPORTANCE = base.CalibratedStats.importance
+
+
+def install_importance(args):
+    """Importance rule for the expert quantizer. --imp-zero floor (base builder: zero entries of an observed expert
+    -> 1% of the row's positive mean) or keep (llama.cpp: zeros stay zero). Unobserved experts keep returning None
+    (the builder counts them); the quantizer maps None to all ones, as llama-quantize does."""
+    import numpy as np
+
+    def importance(self, layer, projection, expert, k):
+        CUR.update(layer=layer, projection=projection, expert=expert)
+        values = ORIG_IMPORTANCE(self, layer, projection, expert, k)      # validation + floor rule
+        if values is None or args.imp_zero == "floor":
+            return values
+        raw, n = read_importance(self, layer, projection, expert, k)
+        return (raw / np.float32(n)).astype(np.float32).tolist()         # float sums / float count, as quantize.cpp
+
+    base.CalibratedStats.importance = importance
+
+
+def make_quantizer(args, torch):
+    """bits-4 expert quantizer for --quantizer; returns quantize(t, bits, gs, imp) -> (int8 codes, bf16 scales)."""
+    if args.quantizer == "own":
+        return make_iq4nl_quantizer(torch, args.steps, args.refit)
+
+    def quantize(t, bits, gs, imp):
+        assert bits == 4 and gs == GS
+        x = t.float()
+        if args.src_round == "f16":
+            x = x.half().float()
+        qw = imp.float() if imp is not None else torch.ones(x.shape[1])
+        if args.quantizer == "ggml-xs":
+            q = iq4_ggml.quantize_iq4_xs(x, qw, fma=args.fma)
+        elif args.quantizer == "ggml-nl":
+            q = iq4_ggml.quantize_iq4_nl(x, qw, fma=args.fma)
+        else:
+            raise ValueError(args.quantizer)
+        return (q["idx"] - 8).to(torch.int8), q["scale"].to(torch.bfloat16)
+
+    return quantize
+
+
 def dequant_iq4nl(torch, codes, scales, gs=GS):
     grid = torch.tensor(KV_IQ4NL, dtype=torch.float32)
     n, kd = codes.shape
@@ -97,7 +163,9 @@ def install(args, torch):
         base.W5 = set()
     base.GROUP_SIZE = GS
     orig_ops = base.q_rtn_ops
-    nl = make_iq4nl_quantizer(torch, args.steps, args.refit)
+    if getattr(args, "from_gguf", None) is None:     # install_gguf keeps its own importance hook
+        install_importance(args)
+    nl = make_quantizer(args, torch)
 
     def q_rtn_ops(path, torch_, device):
         lsq, pack = orig_ops(path, torch_, device)
@@ -149,7 +217,8 @@ def install(args, torch):
                                               "int5_g128": sorted(base.W5)}
         r["routed_experts"] = {"mode": args.mode, "alexct_iq4nl": {"codebook": "llama.cpp kvalues_iq4nl", "group_size": GS,
                                "scale_dtype": "bfloat16", "bits_per_weight": 4.5, "search_steps": args.steps,
-                               "refit_passes": args.refit},
+                               "refit_passes": args.refit, "quantizer": args.quantizer, "fma": args.fma,
+                               "src_round": args.src_round, "imp_zero": args.imp_zero},
                                "int5": {"group_size": W5_GS, "quantizer": "native AVX2 LSQ" if args.w5_native_lsq else "q_rtn lsq"},
                                "builder": "tools/as1/qwen4_iq4nl_ct.py"}
         r["recommended_humming_input"] = {"dtype": "int8", "allow_fallback": False}
@@ -165,11 +234,12 @@ def probe(args, torch):
     from safetensors import safe_open
 
     index = json.loads((args.snapshot / base.INDEX).read_bytes())
-    quant = make_iq4nl_quantizer(torch, args.steps, args.refit)
+    install_importance(args)
+    quant = make_quantizer(args, torch)
     lsq, _ = base.q_rtn_ops(args.q_rtn, torch, "cpu")
     if args.native_lsq is not None:
-        from qwen4_native_lsq import make_quantizer
-        lsq = make_quantizer(args.native_lsq, args.threads)
+        from qwen4_native_lsq import make_quantizer as native_quantizer
+        lsq = native_quantizer(args.native_lsq, args.threads)
     layer = args.probe
     with base.calibration(args.imatrix) as stats:
         for kind in ("gate_up_proj", "down_proj"):
@@ -183,9 +253,10 @@ def probe(args, torch):
                 for projection in spec.projections:
                     m = spec.split(tensor[expert], projection).float()
                     k = m.shape[1]
-                    vals = stats.importance(layer, projection, expert, k)
+                    vals = ORIG_IMPORTANCE(stats, layer, projection, expert, k)   # error metric: as before
                     imp = torch.ones(k) if vals is None else torch.tensor(vals, dtype=torch.float32)
-                    c, s = quant(m, 4, GS, imp)
+                    qv = stats.importance(layer, projection, expert, k)           # quantizer input: --imp-* rule
+                    c, s = quant(m, 4, GS, None if qv is None else torch.tensor(qv, dtype=torch.float32))
                     tot["iq4nl_g32"] += float((((dequant_iq4nl(torch, c, s) - m) ** 2) * imp).sum())
                     for bits in (4, 5):
                         c2, s2 = lsq(m.to(torch.bfloat16), bits, 128, imp)
@@ -195,6 +266,61 @@ def probe(args, torch):
                   + ", ".join(f"{a} {b:.4g}" for a, b in tot.items())
                   + f"; iq4nl/int4 {tot['iq4nl_g32'] / tot['int4_g128']:.3f} iq4nl/int5 {tot['iq4nl_g32'] / tot['int5_g128']:.3f}",
                   flush=True)
+
+
+def gguf_expert_rows(tensors, layer, projection, expert, n, k):
+    """Raw GGUF bytes [n, row bytes] of one expert projection, and the tensor type name."""
+    import numpy as np
+    names = {"gate_proj": "ffn_gate_exps", "up_proj": "ffn_up_exps", "down_proj": "ffn_down_exps"}
+    t = tensors[f"blk.{layer}.{names[projection]}.weight"]
+    kind = t.tensor_type.name
+    bpb, wpb = {"IQ4_XS": (136, 256), "IQ4_NL": (18, 32)}[kind]
+    rows = np.asarray(t.data).reshape(-1, k // wpb * bpb)
+    return rows[expert * n:(expert + 1) * n], kind
+
+
+def verify_gguf(args, torch):
+    """--probe LAYER --verify-gguf GGUF: requantize the BF16 experts with the iq4_ggml port and compare the GGUF block
+    bytes, for fma in (off, on) x source in (bf16, f16-rounded). One of the four should give 100% equal rows."""
+    import json
+    import numpy as np
+    from gguf import GGUFReader
+    from safetensors import safe_open
+
+    index = json.loads((args.snapshot / base.INDEX).read_bytes())
+    reader = GGUFReader(str(args.verify_gguf))
+    tensors = {t.name: t for t in reader.tensors}
+    combos = [(fma, src) for fma in (False, True) for src in ("none", "f16")]
+    tot = {c: [0, 0] for c in combos}            # equal rows, rows
+    layer = args.probe
+    with base.calibration(args.imatrix) as stats:
+        for kind in ("gate_up_proj", "down_proj"):
+            name = f"model.language_model.layers.{layer}.mlp.experts.{kind}"
+            spec = base.RoutedTensor(layer, kind)
+            with safe_open(args.snapshot / index["weight_map"][name], framework="pt", device="cpu") as f:
+                tensor = f.get_tensor(name)
+            for expert in range(args.probe_experts):
+                for projection in spec.projections:
+                    m = spec.split(tensor[expert], projection).float()
+                    n, k = m.shape
+                    ref, ttype = gguf_expert_rows(tensors, layer, projection, expert, n, k)
+                    raw, cnt = read_importance(stats, layer, projection, expert, k)
+                    qw = torch.from_numpy(raw / np.float32(cnt)) if cnt > 0 else torch.ones(k)
+                    for fma, src in combos:
+                        x = m.half().float() if src == "f16" else m
+                        if ttype == "IQ4_XS":
+                            got = iq4_ggml.pack_iq4_xs(iq4_ggml.quantize_iq4_xs(x, qw, fma=fma)).numpy()
+                        else:
+                            got = iq4_ggml.pack_iq4_nl(iq4_ggml.quantize_iq4_nl(x, qw, fma=fma)).numpy()
+                        tot[(fma, src)][0] += int((got == ref).all(1).sum())
+                        tot[(fma, src)][1] += n
+                print(f"layer {layer} {kind} expert {expert} ({ttype}): " + ", ".join(
+                    f"fma={int(fma)} src={src} {tot[(fma, src)][0]}/{tot[(fma, src)][1]}" for fma, src in combos),
+                    flush=True)
+    best = max(combos, key=lambda c: tot[c][0])
+    eq, rows = tot[best]
+    print(f"VERIFY layer {layer}: best fma={int(best[0])} src={best[1]}: {eq}/{rows} rows byte-identical"
+          + (" -> BIT-EXACT" if eq == rows else " -> NOT exact"), flush=True)
 
 
 def install_gguf(args, torch):
@@ -285,19 +411,32 @@ def main():
     p.add_argument("--probe", type=int)
     p.add_argument("--probe-experts", type=int, default=8)
     p.add_argument("--mode", choices=("all", "hybrid"), default="hybrid")
+    p.add_argument("--quantizer", choices=("own", "ggml-xs", "ggml-nl"), default="own",
+                   help="own: the search above; ggml-xs / ggml-nl: bit-exact llama.cpp quantize_iq4_xs / _nl port")
+    p.add_argument("--fma", action="store_true", help="ggml-*: reproduce a llama.cpp build with FMA contraction")
+    p.add_argument("--src-round", choices=("none", "f16"), default="none",
+                   help="ggml-*: quantize F16-rounded weights (GGUF converted with --outtype f16)")
+    p.add_argument("--imp-zero", choices=("floor", "keep"), default=None,
+                   help="zero imatrix entries of observed experts: floor (1%% of mean; default for own) or keep "
+                        "(llama.cpp; default for ggml-*)")
+    p.add_argument("--verify-gguf", type=Path, help="with --probe: byte-compare the ggml port with this GGUF")
     p.add_argument("--w5-native-lsq", type=Path, help="AVX2 LSQ library for the int5 g128 layers (hybrid)")
     args, rest = p.parse_known_args()
+    if args.imp_zero is None:
+        args.imp_zero = "floor" if args.quantizer == "own" else "keep"
     import torch
     torch.set_num_threads(args.threads)
     if args.probe is not None:
         q = argparse.ArgumentParser()
         q.add_argument("snapshot", type=Path)
         q.add_argument("--imatrix", type=Path, required=True)
-        q.add_argument("--q-rtn", type=Path, required=True)
+        q.add_argument("--q-rtn", type=Path, required=args.verify_gguf is None)
         q.add_argument("--native-lsq", type=Path)
         a2 = q.parse_args(rest)
         for k, v in vars(a2).items():
             setattr(args, k, v)
+        if args.verify_gguf is not None:
+            return verify_gguf(args, torch)
         return probe(args, torch)
     if args.from_gguf is not None:
         install_gguf(args, torch)
