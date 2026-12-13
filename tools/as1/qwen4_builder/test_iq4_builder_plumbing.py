@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_iq4_builder_plumbing.py (Claude Duet, 2026-12-13): no-data check of the qwen4_iq4nl_ct.py --quantizer ggml-*
-path: imatrix row reads, the importance rules, and that codes + BF16 scales equal what the --from-gguf import makes
-from llama.cpp's own C output for the same weights.
+path: imatrix row reads, the importance rules, and that codes + BF16 scales (and --scales fp32: bit-exact fp32
+scales) equal what the --from-gguf import makes from llama.cpp's own C output for the same weights.
 
 usage: test_iq4_builder_plumbing.py LLAMA_CPP_DIR
 Writes a synthetic importance GGUF with the pinned file's layout (40 layers x 3 expert projections x 256 experts,
@@ -170,6 +170,10 @@ def main():
                 ix, sc = decode_c(cbytes, n_out, k)
                 same = torch.equal(codes, (ix - 8).to(torch.int8)) and torch.equal(
                     scales.view(torch.int16), sc.to(torch.bfloat16).view(torch.int16))
+                args.scales = "fp32"
+                codes32, scales32 = ct.make_quantizer(args, torch)(x, 4, ct.GS, imp)
+                args.scales = "bf16"
+                same &= torch.equal(codes32, codes) and torch.equal(scales32.view(torch.int32), sc.view(torch.int32))
                 ok &= same
                 fails += not ok
                 print(f"layer {layer:2d} {proj:9s} expert {e:3d} count {int(counts[e]):4d}: "
