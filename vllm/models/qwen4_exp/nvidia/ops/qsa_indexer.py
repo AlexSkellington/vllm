@@ -8,10 +8,13 @@ import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
+
+logger = init_logger(__name__)
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
@@ -397,6 +400,27 @@ def warmup_qsa_mqa_paged_decode(
     return profiles
 
 
+# (TILE_R, STAGES, num_warps), tried in order: the first is tuned on GB300
+# (up to 227 KiB of shared memory per block). How much shared memory one
+# config takes depends on the Triton version and on argument specialization
+# (one Triton build on SM86 asked 151552 bytes for the bf16 GB300 tile, over
+# the 101376-byte limit), so a config that does not fit falls through to the
+# next one, smaller in TILE_R or stages, and the choice is kept per device,
+# dtype and head shape. Index 0 is the fp16/bf16 list, 1 the fp8 one.
+_PREFILL_CONFIGS: tuple[tuple[tuple[int, int, int], ...], ...] = (
+    ((64, 2, 4), (32, 2, 4), (32, 1, 4), (16, 1, 4)),
+    ((32, 2, 8), (32, 1, 8), (16, 1, 4)),
+)
+_prefill_config_index: dict[tuple, int] = {}
+
+try:
+    from triton.runtime.errors import OutOfResources as _OutOfResources
+except ImportError:  # pragma: no cover - Triton placeholder without a GPU stack
+
+    class _OutOfResources(Exception):  # type: ignore[no-redef]
+        pass
+
+
 def _prefill_logits(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -421,41 +445,58 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
-        TILE_R, STAGES, num_warps = 32, 2, 8
-    else:
-        TILE_R, STAGES, num_warps = 64, 2, 4
+    key = (q.device.index, k_cache.dtype, q.shape[1], q.shape[2])
+    configs = _PREFILL_CONFIGS[k_cache.dtype == torch.float8_e4m3fn]
+    start = _prefill_config_index.get(key, 0)
     BLOCK_N = 64
     K_TILES = 16
-    grid = (
-        page_table.shape[0],
-        triton.cdiv(min(num_queries, max_query_len), TILE_R),
-        triton.cdiv(logits_width, BLOCK_N * K_TILES),
-    )
-    _qsa_mqa_paged_prefill_kernel[grid](
-        q,
-        k_cache,
-        page_table,
-        query_start_loc,
-        visible_blocks,
-        logits,
-        *q.stride()[:-1],
-        *k_cache.stride()[:2],
-        *page_table.stride()[:-1],
-        *logits.stride()[:-1],
-        num_queries,
-        query_offset,
-        page_table.shape[1],
-        PAGE_SIZE=k_cache.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        TILE_R=TILE_R,
-        BLOCK_N=BLOCK_N,
-        K_TILES=K_TILES,
-        STAGES=STAGES,
-        num_warps=num_warps,
-    )
+    for index in range(start, len(configs)):
+        TILE_R, STAGES, num_warps = configs[index]
+        grid = (
+            page_table.shape[0],
+            triton.cdiv(min(num_queries, max_query_len), TILE_R),
+            triton.cdiv(logits_width, BLOCK_N * K_TILES),
+        )
+        try:
+            _qsa_mqa_paged_prefill_kernel[grid](
+                q,
+                k_cache,
+                page_table,
+                query_start_loc,
+                visible_blocks,
+                logits,
+                *q.stride()[:-1],
+                *k_cache.stride()[:2],
+                *page_table.stride()[:-1],
+                *logits.stride()[:-1],
+                num_queries,
+                query_offset,
+                page_table.shape[1],
+                PAGE_SIZE=k_cache.shape[1],
+                NUM_HEADS=q.shape[1],
+                HEAD_DIM=q.shape[2],
+                TILE_R=TILE_R,
+                BLOCK_N=BLOCK_N,
+                K_TILES=K_TILES,
+                STAGES=STAGES,
+                num_warps=num_warps,
+            )
+        except _OutOfResources:
+            # The kernel compiles before it launches, so nothing ran yet.
+            if index + 1 == len(configs):
+                raise
+            continue
+        if index != start:
+            _prefill_config_index[key] = index
+            logger.info_once(
+                "QSA indexer prefill: tile %s does not fit this GPU's shared "
+                "memory; using TILE_R=%d STAGES=%d num_warps=%d.",
+                configs[start],
+                TILE_R,
+                STAGES,
+                num_warps,
+            )
+        break
     return logits
 
 
