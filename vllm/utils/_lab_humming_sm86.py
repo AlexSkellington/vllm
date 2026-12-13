@@ -74,6 +74,35 @@ def lookup_moe_override(
     return None
 
 
+_warned_keys: set[str] = set()
+
+
+def warn_unmatched_moe_key(entries: list[dict], key: dict, sm_count: int) -> None:
+    """Log once when no table entry has this layer's key at any M.
+
+    A table swept with other shapes (e.g. the full moe_inter of a TP>1 run)
+    would otherwise be ignored without a word.
+    """
+    text = json.dumps(key, sort_keys=True)
+    if text in _warned_keys:
+        return
+    _warned_keys.add(text)
+    if any(
+        entry.get("sm_count") in (None, sm_count)
+        and all(entry.get(name) == value for name, value in key.items())
+        for entry in entries
+    ):
+        return
+    from vllm.logger import init_logger
+
+    init_logger(__name__).warning(
+        "%s has no entry for MoE GEMM %s on %d SMs; stock schedule used.",
+        MOE_TABLE_ENV,
+        text,
+        sm_count,
+    )
+
+
 def install() -> None:
     """Extend the pinned Humming 0.1.18 runtime before kernel selection."""
     from humming import dtypes
@@ -137,14 +166,13 @@ def install() -> None:
             and not use_batch_invariant
             and not use_f16_accum
         ):
+            key = moe_table_key(layer_config, gemm_type)
             override = lookup_moe_override(
-                moe_entries,
-                moe_table_key(layer_config, gemm_type),
-                shape_m,
-                current_device.sm_count,
+                moe_entries, key, shape_m, current_device.sm_count
             )
             if override is not None:
                 return config | override
+            warn_unmatched_moe_key(moe_entries, key, current_device.sm_count)
         if (
             cls.sm_version != 86
             or gemm_type != GemmType.DENSE
