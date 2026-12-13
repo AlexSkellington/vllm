@@ -372,7 +372,7 @@ def calibrate(args):
     S, T = ids.shape
     log(f"calibration: {S} x {T} tokens, layers 0..{last} ({len(layers)} GPTQ), {args.quantizer} "
         f"format {args.format}, damp {args.gptq_damp}, blocksize {args.gptq_blocksize}, min tokens "
-        f"{args.min_expert_tokens}, {torch.get_num_threads()} threads")
+        f"{args.min_expert_tokens or 'K'}, {torch.get_num_threads()} threads")
     run_cfg = {k: v for k, v in vars(args).items() if k in (
         "quantizer", "format", "gptq_damp", "gptq_blocksize", "min_expert_tokens", "seq_len", "steps", "refit",
         "fma", "forward_unselected")}
