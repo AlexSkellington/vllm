@@ -37,7 +37,7 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
 )
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
-from vllm.scalar_type import scalar_types
+from vllm.scalar_type import ScalarType, scalar_types
 
 logger = init_logger(__name__)
 
@@ -50,6 +50,12 @@ WNA16_SUPPORTED_TYPES_MAP = {
     6: scalar_types.uint6b32,
     7: scalar_types.uint7b64,
     8: scalar_types.uint8b128,
+}
+# Alex_C.T codebook weights: index storage type; lab Humming decodes the values.
+LAB_CODEBOOK_TYPES = {
+    "iq4nl": scalar_types.uint4b8,
+    "iq4nl7": scalar_types.uint4b8,
+    "alexct_bin1": ScalarType.uint(1, 1),  # sign-binary: index 0 -> -1, 1 -> +1
 }
 WNA16_ZP_SUPPORTED_TYPES_MAP = {
     2: scalar_types.uint2,
@@ -95,6 +101,15 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                 "size and strategy is not channelwise."
             )
 
+        if codebook is not None:
+            self.quant_type = LAB_CODEBOOK_TYPES[codebook]
+            bits = self.quant_type.size_bits
+            if num_bits != bits or not symmetric:
+                raise ValueError(
+                    f"Codebook {codebook} requires symmetric {bits}-bit weights."
+                )
+            return
+
         if num_bits not in WNA16_SUPPORTED_TYPES_MAP:
             raise ValueError(
                 f"Unsupported num_bits = {num_bits}. "
@@ -107,9 +122,6 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
                 f"num_bits = {num_bits}. Supported: "
                 f"{list(WNA16_ZP_SUPPORTED_TYPES_MAP)}"
             )
-
-        if codebook is not None and (num_bits != 4 or not symmetric):
-            raise ValueError(f"Codebook {codebook} requires symmetric 4-bit weights.")
 
         self.quant_type = (
             WNA16_ZP_SUPPORTED_TYPES_MAP[num_bits]
