@@ -23,7 +23,8 @@ scale per 32):
   ggml-nl  bit-exact port of llama.cpp quantize_iq4_nl (block 32, fp16 scale).
 --fma reproduces a llama.cpp build compiled with FMA contraction; --src-round f16 quantizes from F16-rounded
 weights (a GGUF converted with --outtype f16). --probe LAYER --verify-gguf GGUF compares the port's GGUF bytes with
-the GGUF's own expert tensors for all four combinations."""
+the GGUF's own expert tensors for all four combinations. --scales fp32 (with --from-gguf, ggml-xs or ggml-nl) keeps
+the exact fp32 scale instead of its BF16 rounding and writes observer "alexct_iq4xs" (5.0 bpw on disk)."""
 
 import argparse
 import math
@@ -217,11 +218,13 @@ def make_quantizer(args, torch):
       own         the search above (llama.cpp-style weights, both extremes, +-steps, refit passes);
       ggml-xs     llama.cpp quantize_iq4_xs, bit-exact; scale = bf16(fp16 d * (ls - 32));
       ggml-nl     llama.cpp quantize_iq4_nl, bit-exact; scale = bf16(fp16 d);
+                  with --scales fp32 both keep the exact fp32 scale llama.cpp dequantizes with;
       xs-scale32  ggml-xs's per-32 search (sigma2 over 256, ntry 7) but no 6-bit step: scale = bf16(block LSQ scale),
                   codes re-picked against that bf16 scale (the served value);
       nl-scale32  the same with ggml-nl's search (sigma2 over 32).
     --gain applies to any of them (codes kept). --layer-mode overrides per layer."""
     own = make_iq4nl_quantizer(torch, args.steps, args.refit)
+    sdt = torch.float32 if getattr(args, "scales", "bf16") == "fp32" else torch.bfloat16
     per_layer = parse_layer_modes(getattr(args, "layer_mode", None))
     warned = set()
 
@@ -255,10 +258,10 @@ def make_quantizer(args, torch):
             idx = c.long() + 8
         elif quantizer == "ggml-xs":
             q = iq4_ggml.quantize_iq4_xs(x, qw, fma=args.fma)
-            idx, sc = q["idx"], q["scale"].to(torch.bfloat16)
+            idx, sc = q["idx"], q["scale"].to(sdt)
         elif quantizer == "ggml-nl":
             q = iq4_ggml.quantize_iq4_nl(x, qw, fma=args.fma)
-            idx, sc = q["idx"], q["scale"].to(torch.bfloat16)
+            idx, sc = q["idx"], q["scale"].to(sdt)
         elif quantizer in ("xs-scale32", "nl-scale32"):
             sigma = iq4_ggml.QK_K if quantizer == "xs-scale32" else iq4_ggml.BLOCK
             bs, _ = iq4_ggml.block_search(x, qw, 7, sigma, args.fma)
@@ -308,11 +311,14 @@ def install(args, torch):
 
     base.q_rtn_ops = q_rtn_ops
 
+    fp32 = getattr(args, "scales", "bf16") == "fp32"
+
     def quant_config():
         root = r"(?:model[.]language_model[.](?:model[.])?|language_model[.]model[.]|model[.])?"
         groups = {}
         for name, layers, bits, gs, observer in (
-                ("routed_iq4nl", sorted(set(range(base.LAYERS)) - base.W5), 4, GS, "alexct_iq4nl"),
+                ("routed_iq4nl", sorted(set(range(base.LAYERS)) - base.W5), 4, GS,
+                 "alexct_iq4xs" if fp32 else "alexct_iq4nl"),
                 ("routed_w5", sorted(base.W5), 5, W5_GS, "memoryless_minmax")):
             if not layers:
                 continue
@@ -337,12 +343,14 @@ def install(args, torch):
         for spec in routed.values():
             experts, n, k = spec.shape
             gs = GS if spec.bits == 4 else W5_GS
-            packed += experts * n * (k * spec.bits // 8 + k // gs * 2) + experts * len(spec.projections) * 16
+            scale_bytes = 4 if fp32 and spec.bits == 4 else 2
+            packed += experts * n * (k * spec.bits // 8 + k // gs * scale_bytes) + experts * len(spec.projections) * 16
         r["packed_expert_payload_bytes"] = packed
         r["separate_int4_and_int5_layers"] = {"iq4nl_g32": sorted(set(range(base.LAYERS)) - base.W5),
                                               "int5_g128": sorted(base.W5)}
         r["routed_experts"] = {"mode": args.mode, "alexct_iq4nl": {"codebook": "llama.cpp kvalues_iq4nl", "group_size": GS,
-                               "scale_dtype": "bfloat16", "bits_per_weight": 4.5, "search_steps": args.steps,
+                               "scale_dtype": "float32" if fp32 else "bfloat16",
+                               "bits_per_weight": 5.0 if fp32 else 4.5, "search_steps": args.steps,
                                "refit_passes": args.refit, "quantizer": args.quantizer, "fma": args.fma,
                                "src_round": args.src_round, "imp_zero": args.imp_zero,
                                "gain": args.gain, "imp_unobserved": args.imp_unobserved,
@@ -501,12 +509,12 @@ def install_gguf(args, torch):
         assert bits == 4 and gs == GS
         n, k = t.shape
         idx, sc = decode(cur["layer"], cur["projection"], cur["expert"], n, k)
-        sc16 = sc.to(torch.bfloat16)
+        sc = sc if args.scales == "fp32" else sc.to(torch.bfloat16)
         x = t.float()
-        dq = (grid[idx].view(n, k // GS, GS) * sc16.float().view(n, k // GS, 1)).view(n, k)
+        dq = (grid[idx].view(n, k // GS, GS) * sc.float().view(n, k // GS, 1)).view(n, k)
         rel = float((dq - x).norm() / x.norm().clamp(min=1e-30))
         assert rel < 0.25, (cur, rel)
-        return (idx - 8).to(torch.int8), sc16
+        return (idx - 8).to(torch.int8), sc
 
     # --mode all: every layer from the GGUF. --mode hybrid: W5 layers int5 g128 (native LSQ), the rest from the GGUF.
     install(args, torch)                      # config/report for the mode; quantizer dispatch replaced below
@@ -522,7 +530,8 @@ def install_gguf(args, torch):
     def report(index, routed, ple):
         r = orig_report(index, routed, ple)
         r["routed_experts"] = {"source": "llama.cpp GGUF (no requantization)", "gguf": str(args.from_gguf),
-                               "format": "alexct_iq4nl g32 (IQ4_XS sub-block scales -> bf16)",
+                               "format": ("alexct_iq4xs g32 (exact fp32 d * (ls - 32))" if args.scales == "fp32"
+                                          else "alexct_iq4nl g32 (IQ4_XS sub-block scales -> bf16)"),
                                "builder": "tools/as1/qwen4_iq4nl_ct.py --from-gguf"}
         r["gguf_expert_tensor_types"] = used
         return r
@@ -554,12 +563,21 @@ def main():
     p.add_argument("--imp-zero", choices=("floor", "keep"), default=None,
                    help="zero imatrix entries of observed experts: floor (1%% of mean; default for own) or keep "
                         "(llama.cpp; default for ggml-*)")
+    p.add_argument("--scales", choices=("bf16", "fp32"), default="bf16",
+                   help="bits-4 expert scales: bf16 (observer alexct_iq4nl) or the exact fp32 value llama.cpp "
+                        "dequantizes with (observer alexct_iq4xs, which VLLM_ALEXCT_IQ4XS=compact serves as "
+                        "IQ4_XS headers); fp32 needs --from-gguf or --quantizer/--layer-mode ggml-xs|ggml-nl with "
+                        "--gain lsq")
     p.add_argument("--verify-gguf", type=Path, help="with --probe: byte-compare the ggml port with this GGUF")
     p.add_argument("--w5-native-lsq", type=Path, help="AVX2 LSQ library for the int5 g128 layers (hybrid)")
     args, rest = p.parse_known_args()
     if args.imp_zero is None:
         args.imp_zero = "floor" if args.quantizer == "own" else "keep"
-    parse_layer_modes(args.layer_mode)                 # fail fast on a bad spec
+    modes = parse_layer_modes(args.layer_mode)         # fail fast on a bad spec
+    if args.scales == "fp32" and args.from_gguf is None and any(
+            q not in ("ggml-xs", "ggml-nl") or (g or args.gain) != "lsq"
+            for q, g in [(args.quantizer, None), *modes.values()]):
+        p.error("--scales fp32 keeps llama.cpp's exact scales: use --quantizer/--layer-mode ggml-xs|ggml-nl, --gain lsq")
     import torch
     torch.set_num_threads(args.threads)
     if args.probe is not None:
