@@ -227,6 +227,7 @@ _LAB_CODEBOOKS = {
     # Alex_C.T builder names (tools/as1/qwen4_iq4nl_ct.py, 2026-12-12)
     "alexct_iq4nl": "iq4nl",
     "alexct_iq4xs": "iq4nl",
+    "alexct_bin1": "alexct_bin1",
 }
 
 

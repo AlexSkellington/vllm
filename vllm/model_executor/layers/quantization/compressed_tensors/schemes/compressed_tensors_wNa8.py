@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsScheme,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa: E501
+    LAB_CODEBOOK_TYPES,
     WNA16_SUPPORTED_TYPES_MAP,
     WNA16_ZP_SUPPORTED_TYPES_MAP,
 )
@@ -86,11 +87,14 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         )
 
         if codebook is not None and (
-            codebook != "iq4nl" or num_bits != 4 or not symmetric or input_quant is None
+            codebook not in ("iq4nl", "alexct_bin1")
+            or num_bits != LAB_CODEBOOK_TYPES[codebook].size_bits
+            or not symmetric
+            or input_quant is None
         ):
-            raise ValueError("Exact IQ4 codebook weights require symmetric W4")
+            raise ValueError(f"Unsupported {codebook} codebook weights")
 
-        if num_bits not in WNA16_SUPPORTED_TYPES_MAP:
+        if codebook is None and num_bits not in WNA16_SUPPORTED_TYPES_MAP:
             raise ValueError(
                 f"Unsupported num_bits = {num_bits} for {scheme_name}; "
                 f"supported = {sorted(WNA16_SUPPORTED_TYPES_MAP)}"
@@ -104,7 +108,9 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
             )
 
         self.quant_type = (
-            WNA16_ZP_SUPPORTED_TYPES_MAP[num_bits]
+            LAB_CODEBOOK_TYPES[codebook]
+            if codebook is not None
+            else WNA16_ZP_SUPPORTED_TYPES_MAP[num_bits]
             if not self.symmetric
             else WNA16_SUPPORTED_TYPES_MAP[num_bits]
         )
