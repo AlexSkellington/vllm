@@ -8,6 +8,7 @@ import mmap
 import os
 from collections.abc import Iterable
 from pathlib import Path
+from typing import ClassVar
 
 import torch
 from torch import nn
@@ -59,6 +60,7 @@ __all__ = [
     "Qwen4ExpPLENvFp4EmbeddingMethod",
     "Qwen4ExpPLEPinnedHostEmbedding",
     "Qwen4ExpPLEQ8HostEmbedding",
+    "Qwen4ExpPLEQ8InlineEmbedding",
     "Qwen4ExpPLEQ8PinnedEmbedding",
     "Qwen4ExpPLEQ8UvaEmbeddingMethod",
     "Qwen4ExpPLEUnquantizedEmbeddingMethod",
@@ -381,6 +383,19 @@ class Qwen4ExpPLEQ8PinnedEmbedding(
         self._q8_uva = get_accelerator_view_from_cpu_tensor(packed)
 
 
+class Qwen4ExpPLEQ8InlineEmbedding(Qwen4ExpPLEQ8PinnedEmbedding):
+    """UVA Q8_0 lookup on the compute stream, captured with the layer.
+
+    The prefetch path needs two eager CUDA-graph breaks per PLE layer per step
+    in piecewise mode; this trades its side-stream overlap for none.
+    """
+
+    supports_prefetch: ClassVar[bool] = False
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        return self.sync_lookup(input_)
+
+
 class Qwen4ExpPLEQ8UvaEmbeddingMethod(Qwen4ExpPLEUnquantizedEmbeddingMethod):
     """Lookup for `Qwen4ExpPLEQ8PinnedEmbedding`: Q8_0 bytes in, BF16 rows out."""
 
@@ -680,9 +695,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         sidecar = Path(sidecar_env) if sidecar_env else None
         # Opt-in: pins the rank-owned Q8_0 rows (10.9 GB per rank at TP2) so the
         # GPU decodes them through UVA instead of syncing and staging each step.
+        # "inline" looks them up on the compute stream instead of prefetching.
+        q8_uva_mode = os.environ.get("VLLM_QWEN4_PLE_Q8_UVA", "0")
         q8_uva = (
             sidecar is not None
-            and os.environ.get("VLLM_QWEN4_PLE_Q8_UVA", "0") == "1"
+            and q8_uva_mode in ("1", "inline")
             and is_uva_available()
         )
         if sidecar is not None:
@@ -715,7 +732,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         embedding_cls: type[Qwen4ExpPLEEmbedding] = (
-            Qwen4ExpPLEQ8PinnedEmbedding
+            (
+                Qwen4ExpPLEQ8InlineEmbedding
+                if q8_uva_mode == "inline"
+                else Qwen4ExpPLEQ8PinnedEmbedding
+            )
             if q8_uva
             else Qwen4ExpPLEQ8HostEmbedding
             if sidecar is not None
@@ -746,6 +767,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             Qwen4ExpPLEHostMemoryEmbedding,
             Qwen4ExpPLEQ8HostEmbedding,
             Qwen4ExpPLEQ8PinnedEmbedding,
+            Qwen4ExpPLEQ8InlineEmbedding,
         ):
             embedding_quant_method.supports_pre_processed_weights = False
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
