@@ -76,19 +76,39 @@ def test_indexed_matches_gather(lens, pad):
     torch.testing.assert_close(ht, ht_ref, rtol=0, atol=0)
 
 
+def _fwd_h_autotuner():
+    from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64 as kernel,
+    )
+
+    fn = kernel
+    while not hasattr(fn, "configs"):
+        fn = fn.fn
+    return fn
+
+
+@pytest.mark.parametrize("retune", [False, True])
 @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
-def test_indexed_final_state_in_cache(cache_dtype):
+def test_indexed_final_state_in_cache(cache_dtype, retune, monkeypatch):
     """VLLM_GDN_INDEXED_FINAL_STATE: the kernel writes final states into the
-    cache rows exactly as scatter_states would, and skips the null row."""
+    cache rows exactly as scatter_states would, and skips the null row.
+
+    AS1 2026-12-12: the bf16 case failed in a full run and passed alone. The
+    autotune key includes every tensor dtype, so with a bf16 cache the
+    in-place call (bf16 `ht`) is a new key and the tuner benchmarked the
+    in-place kernel, advancing the cache rows once per launch; with
+    TRITON_CACHE_AUTOTUNING=1 (vLLM's default) later processes read the
+    tuned config from disk and passed. `retune` forces that first-call
+    tuning here so the test is deterministic either way."""
     lens = [5, 70, 1, 20]
     H, Hg, K, V = 4, 2, 128, 128
     rows, pad, null_row = 8, 64, 0
     cu, q, k, v, g, beta, cache = _inputs(lens, H, Hg, K, V, rows, pad)
-    cache = cache.to(cache_dtype) if cache_dtype != torch.float32 else cache
-    if cache_dtype != torch.float32:
-        buf = torch.zeros(rows, H * V * K + pad, dtype=cache_dtype, device=DEVICE)
-        buf[:, : H * V * K] = cache.reshape(rows, -1)
-        cache = buf[:, : H * V * K].view(rows, H, V, K)
+    # One buffer per cache dtype with zeroed row padding, so writes outside
+    # a row's [H, V, K] state show up.
+    buf = torch.zeros(rows, H * V * K + pad, dtype=cache_dtype, device=DEVICE)
+    buf[:, : H * V * K] = cache.reshape(rows, -1).to(cache_dtype)
+    cache = buf[:, : H * V * K].view(rows, H, V, K)
     idx = torch.tensor([5, 2, null_row, 7], dtype=torch.int32, device=DEVICE)
     has = torch.tensor([True, False, False, True], device=DEVICE)
     ref_cache = cache.clone()
@@ -108,6 +128,12 @@ def test_indexed_final_state_in_cache(cache_dtype):
     for i, r in enumerate(idx.tolist()):
         if r != null_row:
             ref_cache[r] = ht_ref[i].to(cache_dtype)
+    if retune:
+        tuner = _fwd_h_autotuner()
+        if len(tuner.configs) < 2:
+            pytest.skip("fwd_h config pinned, nothing to tune")
+        monkeypatch.setattr(tuner, "cache", {})
+        monkeypatch.setattr(tuner, "cache_results", False)
     o, ht = indexed_chunk_gated_delta_rule(
         q=q,
         k=k,
@@ -124,6 +150,7 @@ def test_indexed_final_state_in_cache(cache_dtype):
         final_state_null_row=null_row,
     )
     assert ht is None
+    assert not buf[:, H * V * K :].any(), "write outside a cache row"
     torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
     lossy = INTERPRET and cache_dtype == torch.bfloat16
     torch.testing.assert_close(
