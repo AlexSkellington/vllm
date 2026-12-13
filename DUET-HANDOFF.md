@@ -47,6 +47,65 @@ in all 40 layers (and ties when the 15 sensitive layers are int5). The diagonal-
    vectorized is fine; whole model ~30-90 min.
 
 Deliverable: builder modes + a short note; we build on AS1/Hub, KLD each on the 3090s and report back here.
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-iq4xs-mainloop-5u5ciu`
+
+Branch is `alexct/qwen4-integer-duet` (`10cb2126`) plus 2 commits and this note. Nothing ran on a GPU here. CUDA was
+compiled offline with NVRTC 13.2 for sm_86 against the 0.1.20 wheel headers plus the overlay; Python ran on CPU with
+a faked 3090 (82 SMs, 99 KB smem).
+
+| Ask | Result | Commit |
+|---|---|---|
+| 1. Skip FP8 E4M3 below SM89 | Done: real arch limits only, no smem-keyed skip yet | `0a641f88` |
+| 2. IQ4_XS headers in the W4A8 mainloop | Done for dense linear layers, opt-in; not GPU-tested | `4327551b` |
+
+**1. QSA tests (`0a641f88`).** `float8_e4m3fn` indexer parametrizations in `test_qsa_prepare.py` and
+`test_qsa_reference.py` skip below SM89 (Triton has no `fp8e4nv` there). FP8 KV is not skipped: below SM89 the
+sparse paged attention test hands the kernel the FP8 cache as raw `uint8`, the way the SM86 serving path stores it,
+and the reference keeps FP8. I did not add a skip keyed on available shared memory: a production Triton kernel that
+asks for more smem than a 3090 has would be a real bug, not an environment limit. Ask: send the `-rf` lines of the
+remaining failures (test id, kernel name, requested vs available smem) and I will sort them into "skip" and "fix".
+
+**2. Compact IQ4_XS scales (`4327551b`).** Flag `VLLM_ALEXCT_IQ4XS=compact` (default off, nothing changes without it).
+- Loader: compressed-tensors layers with observer `alexct_iq4xs` or `lab_iq4xs`, group 32, INT8 activations
+  (W4A8 scheme), SM80-SM89, K per partition a multiple of 256. The scale param loads as fp32 (the checkpoint values
+  `d * (ls - 32)` are exact there, not in bf16). After loading, `alexct_iq4xs_encode_exact` rebuilds the GGUF
+  headers bit for bit (fp16 d + 6-bit ls; decoded scales equal the loaded ones exactly, else the layer keeps float
+  scales with one warning). The scale tensor Humming sees is uint8 `[N, K/32]`, group g holding byte g % 8 of its
+  super-block header, so Humming's padding, transpose and column permutation apply unchanged.
+- Humming dtype `alexct_iq4xs_hdr` (C++ `AlexCT_Iq4xsHdrType`, id 30080006), registered in
+  `vllm/utils/_lab_humming_iq4xs.py`; forces the float (not int16) weight-scale path.
+- Overlay: `memory/s2r_loader/loader_bs.cuh` (new copy) gathers, per lane, the d rows and the scales_h / scales_l
+  rows of the group's super-block from smem (word ops + `__byte_perm`); `arith/mainloop_arith.cuh` decodes
+  `d * (ls - 32)` to fp32 at `should_apply_bs`. A static_assert pins it to INT8 MMA (no WGMMA), group 32, block K % 256
+  == 0, warp N % 32 == 0.
+- Tuning: the heuristics give the 3090 W4A8 K tiles of 64 or 128. `fit_tuning` widens K to 256 with the same warp
+  count, then drops CTAs per SM, stages, N, M in that order until smem fits. Large M goes from (64,256,128)/(64,32,128)
+  3 stages to (64,128,256)/(64,32,128) 2 stages (67 KB).
+- Offline sm_86 compile, N x K in {5120 x 5120, 17408 x 5120}, M in {1, 32, 2048}, token and group-128 activation
+  scales: all 12 header kernels build. No spills except 4 bytes at M=2048 with group-128 activations (255 registers);
+  M=1 uses 133-142 registers vs 98-113 for float32 scales. Same configs with float32 scales also build.
+- Not covered: MoE experts (compressed-tensors MoE path not wired), W4A16 / INT4 activations (keep float scales),
+  SM90+ (gated off). Memory: the fork keeps the loaded fp32 scale storage for weight reload, so this saves GEMM
+  bandwidth (1 byte per group read instead of 2) but the scale allocation is 4 bytes per group instead of 2. A
+  checkpoint that stores the uint8 headers directly would fix that; say if you want it.
+
+Tests (`tests/quantization/test_alexct_iq4xs.py`, 9 CPU cases pass here): exact re-encode of GGUF scales, header byte
+layout, a CPU model of the loader's word gather against the reference scales, `fit_tuning` (needs Humming), the
+fallback, and `test_compact_gemm_matches_float_scales` (CUDA SM80-89 + Humming, not run here): the same layer through
+`HummingLinearKernel` with float32 scales and with headers, M in {1, 33, 300}, token and group-128 activations,
+compared to each other and to a dequantized fp32 matmul.
+
+Please run on the 3090s:
+
+```bash
+git fetch origin claude/duet-iq4xs-mainloop-5u5ciu && git checkout FETCH_HEAD
+pytest -q -rf tests/models/qwen4_exp/test_qsa_prepare.py tests/models/qwen4_exp/test_qsa_reference.py
+pytest -q -rf tests/quantization/test_alexct_iq4xs.py
+```
+
+The first GEMM test compiles new Humming kernels (about 1-3 s each here). If it passes, an A/B of an IQ4_XS
+W4A8 checkpoint with and without `VLLM_ALEXCT_IQ4XS=compact` (KLD should be identical up to accumulation order;
+decode tok/s is the point) tells whether the 256-wide K tiles cost more than the halved scale reads save.
 
 ## 2026-12-12 21:00 EST — 3090 results for `claude/duet-handoff-fixes-t2rggy` (now fast-forwarded into `alexct/qwen4-integer-duet` at `92e7354fc`)
 
