@@ -151,6 +151,13 @@ def mean_observed_importance(stats, layer, projection, k, imp_zero):
     return MEAN_IMP[key]
 
 
+def layer_ranges(text):
+    """'0-4,35-39' -> the layers it names."""
+    for r in text.split(","):
+        lo, _, hi = r.partition("-")
+        yield from range(int(lo), int(hi or lo) + 1)
+
+
 def parse_layer_modes(specs):
     """--layer-mode 'LAYERS:QUANTIZER[:GAIN]', LAYERS like 0-4,35-39 -> {layer: (quantizer, gain or None)}."""
     out = {}
@@ -158,10 +165,19 @@ def parse_layer_modes(specs):
         parts = spec.split(":")
         if len(parts) not in (2, 3) or parts[1] not in QUANTIZERS or (len(parts) == 3 and parts[2] not in GAINS):
             raise ValueError(f"bad --layer-mode {spec!r}")
-        for r in parts[0].split(","):
-            lo, _, hi = r.partition("-")
-            for layer in range(int(lo), int(hi or lo) + 1):
-                out[layer] = (parts[1], parts[2] if len(parts) == 3 else None)
+        out.update((layer, (parts[1], parts[2] if len(parts) == 3 else None)) for layer in layer_ranges(parts[0]))
+    return out
+
+
+def parse_layer_efforts(specs):
+    """--layer-effort 'LAYERS:STEPS[:REFIT]' -> {layer: (steps, refit or None)} for the own search."""
+    out = {}
+    for spec in specs or ():
+        parts = spec.split(":")
+        if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts[1:]):
+            raise ValueError(f"bad --layer-effort {spec!r}")
+        effort = (int(parts[1]), int(parts[2]) if len(parts) == 3 else None)
+        out.update((layer, effort) for layer in layer_ranges(parts[0]))
     return out
 
 
@@ -223,7 +239,16 @@ def make_quantizer(args, torch):
                   codes re-picked against that bf16 scale (the served value);
       nl-scale32  the same with ggml-nl's search (sigma2 over 32).
     --gain applies to any of them (codes kept). --layer-mode overrides per layer."""
-    own = make_iq4nl_quantizer(torch, args.steps, args.refit)
+    efforts = parse_layer_efforts(getattr(args, "layer_effort", None))
+    owns = {}
+
+    def own(t, bits, gs, imp):
+        steps, refit = efforts.get(CUR.get("layer"), (args.steps, None))
+        key = (steps, args.refit if refit is None else refit)
+        if key not in owns:
+            owns[key] = make_iq4nl_quantizer(torch, *key)
+        return owns[key](t, bits, gs, imp)
+
     sdt = torch.float32 if getattr(args, "scales", "bf16") == "fp32" else torch.bfloat16
     per_layer = parse_layer_modes(getattr(args, "layer_mode", None))
     warned = set()
@@ -557,6 +582,8 @@ def main():
                         "builder), mean (mean of the layer's observed rows), x2 (llama.cpp's no-imatrix x^2 weight)")
     p.add_argument("--layer-mode", action="append",
                    help="per-layer override 'LAYERS:QUANTIZER[:GAIN]', e.g. 0-4,35-39:ggml-xs (repeatable)")
+    p.add_argument("--layer-effort", action="append",
+                   help="per-layer 'own' search effort 'LAYERS:STEPS[:REFIT]', e.g. 0-4,10-14,35-39:15:4 (repeatable)")
     p.add_argument("--fma", action="store_true", help="ggml-*: reproduce a llama.cpp build with FMA contraction")
     p.add_argument("--src-round", choices=("none", "f16"), default="none",
                    help="ggml-*: quantize F16-rounded weights (GGUF converted with --outtype f16)")
@@ -574,6 +601,7 @@ def main():
     if args.imp_zero is None:
         args.imp_zero = "floor" if args.quantizer == "own" else "keep"
     modes = parse_layer_modes(args.layer_mode)         # fail fast on a bad spec
+    parse_layer_efforts(args.layer_effort)
     if args.scales == "fp32" and args.from_gguf is None and any(
             q not in ("ggml-xs", "ggml-nl") or (g or args.gain) != "lsq"
             for q, g in [(args.quantizer, None), *modes.values()]):
