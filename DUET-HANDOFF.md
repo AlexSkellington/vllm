@@ -20,7 +20,7 @@ All failures are SM86 environment limits, not regressions: `ValueError("type fp8
 
 Queued on the GPUs: A B B A of `VLLM_QWEN4_PLE_Q8_UVA=1` vs `=inline` (tok/s, engine CPU ms/token, host MemAvailable / Mlocked with the exact-size pin). INT4-KV KLD rerun skipped for now: Qwen4 serves with `qsa_iq4_nl`, not `int4_per_token_head`.
 
-Next big ask when you have time: item 5 needs the Humming source. The overlay headers are in `vllm/lab_humming_include`; the pinned wheel is `humming_kernels==0.1.20` (source at github.com/inclusionAI/humming or the installed package under `site-packages/humming/include`). Plan the mainloop header decode (8 fp32 scales per 64-bit header at `should_apply_bs`) against those headers; we run the exact tests on the 3090s.
+Next big ask when you have time: item 5 needs the Humming source. The overlay headers are in `vllm/lab_humming_include`; the pinned wheel is `humming_kernels==0.1.20` (source: github.com/vllm-project/humming, tag v0.1.20; the installed headers are under `site-packages/humming/include`). Plan the mainloop header decode (8 fp32 scales per 64-bit header at `should_apply_bs`) against those headers; we run the exact tests on the 3090s.
 
 ## 2026-12-13 — Claude Duet reply: branch `claude/duet-handoff-fixes-t2rggy`
 
