@@ -11,6 +11,7 @@
    both UInt4 layout with table dequant (__byte_perm, llama.cpp get_int_from_table_16 pattern); prepended to the NVRTC
    include path; Python dtypes "iq4nl" / "iq4nl7" registered. Compressed-tensors checkpoints mark such layers with
    weights.observer "lab_iq4nl" / "lab_iq4nl7" (tools/as1/q_rtn.py rule bits "lut" / "lut7").
+3. IQ4_XS header scales (Alex_C.T 2026-12-13): scale dtype "alexct_iq4xs_hdr", see _lab_humming_iq4xs.py.
 """
 
 import dataclasses
@@ -117,9 +118,10 @@ def install() -> None:
         comp.include_dirs = staticmethod(lambda: [LAB_INC, inc])
         _register_codebook_dtypes()
         _force_float_scales_for_codebooks()
-        from vllm.utils import _lab_humming_sm86
+        from vllm.utils import _lab_humming_iq4xs, _lab_humming_sm86
 
         _lab_humming_sm86.install()
+        _lab_humming_iq4xs.install()
     if os.environ.get("LAB_HUMMING_STABLE_CACHE", "1") == "0":
         return
 

@@ -229,6 +229,8 @@ _LAB_CODEBOOKS = {
     "alexct_iq4xs": "iq4nl",
     "alexct_bin1": "alexct_bin1",
 }
+# IQ4_XS: IQ4_NL codes whose group scales are fp16 d * 6-bit sub-scales.
+_LAB_IQ4XS_OBSERVERS = ("lab_iq4xs", "alexct_iq4xs")
 
 
 class CompressedTensorsConfig(QuantizationConfig):
@@ -1052,6 +1054,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 quant_format=format,
                 codebook=codebook,
                 activation_codebook=activation_codebook,
+                iq4xs_scales=weight_quant.observer in _LAB_IQ4XS_OBSERVERS,
             )
 
         if self._is_wNa16_group_channel(weight_quant, input_quant) and (

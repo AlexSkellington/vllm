@@ -67,6 +67,13 @@ class HummingLinearKernel(MPLinearKernel):
             quant_config["has_zero_point"] = True
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
+        if getattr(layer, "_alexct_iq4xs", False):
+            from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (  # noqa: E501
+                alexct_iq4xs_compact_layer_scales,
+            )
+
+            if alexct_iq4xs_compact_layer_scales(layer):
+                quant_config["scale_dtype"] = "alexct_iq4xs_hdr"
         input_quant_config = getattr(layer, "_humming_input_quant_config", None)
         input_schema = None
         if (act_key := _ACT_QUANT_KEYS.get(self.config.act_type)) is not None:

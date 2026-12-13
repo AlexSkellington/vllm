@@ -34,6 +34,9 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     WNA16_SUPPORTED_TYPES_MAP,
     WNA16_ZP_SUPPORTED_TYPES_MAP,
 )
+from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (
+    alexct_iq4xs_compact_enabled,
+)
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_repeat_scales_on_all_ranks,
 )
@@ -65,6 +68,7 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         quant_format: str = "pack-quantized",
         codebook: str | None = None,
         activation_codebook: bool = False,
+        iq4xs_scales: bool = False,
     ):
         scheme_name = f"WNA{self.activation_bits}Int"
         self.num_bits = num_bits
@@ -77,6 +81,11 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         self.quant_format = quant_format
         self.codebook = codebook
         self.activation_codebook = activation_codebook
+        # Alex_C.T: keep IQ4_XS scales exact (fp32) so the kernel can use their
+        # 4.25-bit super-block headers (VLLM_ALEXCT_IQ4XS=compact).
+        self.iq4xs_scales = (
+            iq4xs_scales and self.group_size == 32 and alexct_iq4xs_compact_enabled()
+        )
         self.widen_activation = self.activation_bits == 4 and (
             self.activation_codebook
             or codebook is not None
@@ -220,6 +229,8 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
             )
         if self.codebook is not None:
             layer._lab_codebook = self.codebook
+        if self.iq4xs_scales:
+            layer._alexct_iq4xs = True
 
         # --- weight parameters ---
         group_size = self.group_size if self.group_size != -1 else input_size
@@ -252,7 +263,9 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         )
 
         scale_data = torch.empty(
-            output_size_per_partition, scales_and_zp_size, dtype=params_dtype
+            output_size_per_partition,
+            scales_and_zp_size,
+            dtype=torch.float32 if self.iq4xs_scales else params_dtype,
         )
         if partition_scales:
             weight_scale = GroupQuantScaleParameter(
