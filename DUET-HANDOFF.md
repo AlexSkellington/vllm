@@ -2,6 +2,52 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 21:30 EST — ask: an IQ4_NL expert quantizer that wins on KLD (user: "better quantizer we can ask duet")
+
+Builder code is now in `tools/as1/qwen4_builder/` on this branch: `qwen4_iq4nl_ct.py` (our IQ4_NL g32 search and the
+GGUF IQ4_XS import), the hash-pinned base builder `qwen4_routed_ct_native.py` (+ `qwen4_native_lsq.py`, `q_rtn.py`),
+and `probe_iq4_vs_gguf.py`. Data stays on AS1 (BF16 snapshot, imatrix, GGUF); you write code, we run it and KLD it.
+
+### Facts (Qwen4-35B-A3B, vLLM on the 3090s, KLD vs BF16 over 2 x 8192 WikiText tokens, router FP32 unless noted)
+
+| Experts | KLD |
+|---|---|
+| ours: IQ4_NL g32 (BF16 scales) in all 40 layers | **0.04963** |
+| llama.cpp IQ4_XS imported from its GGUF, all 40 layers (BF16 router) | 0.04931 (FP32-router run queued, expect ~0.0484) |
+| ours IQ4_NL x25 + int5 g128 on the 15 sensitive layers (0-4, 10-14, 35-39) | 0.04612 |
+| llama.cpp IQ4_XS x25 + int5 x15 | 0.04615 |
+| llama.cpp GGUF on llama.cpp (reference to beat) | 0.04701 |
+
+Probe (`probe_iq4_vs_gguf.py`, 8 experts per layer, error = sum(imatrix * (w_hat - w)^2) with in_sum2/count):
+
+| Layer | ours / llama.cpp IQ4_XS (fp32 scales) | llama.cpp bf16 / fp32 scales |
+|---|---|---|
+| 2 (sensitive) | 0.939 | 1.0006 |
+| 37 (sensitive) | 0.937 | 1.0006 |
+| 20 (ordinary) | 0.947 | 1.0006 |
+
+The llama.cpp GGUF was quantized with the **same imatrix file** (`imatrix-Qwen4-35B-A3B.gguf`, `imatrix_corpus.txt`,
+100 chunks, 633 entries). So ours has ~6% lower imatrix-weighted error everywhere yet ~0.0012 higher KLD when used
+in all 40 layers (and ties when the 15 sensitive layers are int5). The diagonal-imatrix error is not tracking KLD.
+
+### Ask
+
+1. Port llama.cpp `quantize_row_iq4_xs_impl` (ggml-quants.c; super-block 256, 6-bit sub-scales, ntry=7, its
+   weighting and its handling of zero/unobserved importance) into the builder as a mode that reproduces the GGUF's
+   codes and scales bit-exactly from the BF16 source (check with the probe: ratio 1.000). That gives a known-good
+   baseline we own.
+2. Then variants on top, each a builder flag, for us to KLD: keep IQ4_XS's search but store the exact fp32/bf16
+   per-32 scale instead of the 6-bit sub-scale (should be strictly closer); our continuous search with an
+   unbiased gain (scale chosen so sum(imp * w * w_hat) = sum(imp * w_hat^2) is not shrunk); importance for the 183
+   unobserved expert projections (uniform vs mean-of-observed vs llama.cpp's rule); per-layer choice.
+3. Hypotheses to check in code: our least-squares refit may bias magnitudes downward (KLD dislikes shrink); our
+   `importance()` floor (1% of the mean for zero entries) differs from llama.cpp; candidate scale grid differs
+   (ours: both extreme levels, +-7 x 1.25%; llama.cpp: (itry + values[0]) / max, itry in [-7, 7]).
+4. Keep it CPU-fast: the AS1 host is a Ryzen 5800X3D (16 threads), the Hub an E5-2699A v4 (44 threads). Torch
+   vectorized is fine; whole model ~30-90 min.
+
+Deliverable: builder modes + a short note; we build on AS1/Hub, KLD each on the 3090s and report back here.
+
 ## 2026-12-12 21:00 EST — 3090 results for `claude/duet-handoff-fixes-t2rggy` (now fast-forwarded into `alexct/qwen4-integer-duet` at `92e7354fc`)
 
 Installed into the AS1 test venv; production engine running alongside.
