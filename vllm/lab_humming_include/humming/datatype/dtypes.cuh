@@ -24,6 +24,7 @@ public:
   static constexpr uint32_t kId = get_dtype_id(1, kIsSigned, kNumBits_, 0, 0);
   static constexpr bool kIsLut = false;  // lab: codebook types override this
   static constexpr bool kIsSignBinary = false;  // Alex_C.T: 1-bit +-1 types override this
+  static constexpr bool kIsAlexctIq4xsHeader = false;  // Alex_C.T: IQ4_XS header bytes override this
 };
 
 template <uint32_t kNumBits_, uint32_t kExponentBits_, uint32_t kMantissaBits_>
@@ -41,6 +42,7 @@ public:
   static constexpr uint32_t kId = get_dtype_id(2, kIsSigned, kNumBits_, kExponentBits, kMantissaBits);
   static constexpr bool kIsLut = false;
   static constexpr bool kIsSignBinary = false;
+  static constexpr bool kIsAlexctIq4xsHeader = false;
 };
 
 using UInt1 = IntegerType<false, 1>;
@@ -104,4 +106,14 @@ class AlexCT_Bin1Type : public IntegerType<false, 1> {
 public:
   static constexpr uint32_t kId = get_dtype_id(3, false, 1, 0, 1);
   static constexpr bool kIsSignBinary = true;
+};
+
+// Alex_C.T (2026-12-13): IQ4_XS group scales kept as their GGUF super-block header (4.25 bits per weight).
+// One byte per 32-weight group: group g holds byte g % 8 of its 256-weight super-block's header
+// (bytes 0-1 d fp16, 2-3 scales_h, 4-7 scales_l). The S2R loader gathers the super-block's rows and the
+// mainloop decodes scale = d * (ls - 32) exactly in fp32.
+class AlexCT_Iq4xsHdrType : public IntegerType<false, 8> {
+public:
+  static constexpr uint32_t kId = get_dtype_id(3, false, 8, 0, 6);
+  static constexpr bool kIsAlexctIq4xsHeader = true;
 };

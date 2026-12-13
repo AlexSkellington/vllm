@@ -71,7 +71,15 @@ public:
   uint32_t as[2][kNumASPerGroup];
   uint32_t q_as[kNumASPerGroup];
   static constexpr uint32_t kNumLoadedBS = kUsePackedKLayout && kUseFusedE8m0Scale ? 2 * kNumKSlabs : kNumBSPerGroup;
-  alignas(16) uint32_t bs[2][CEIL_DIV(kNumLoadedBS, 8) * 8 * ElementBS::kBits / 32];
+  // Alex_C.T IQ4_XS headers: the S2R loader leaves the 6-bit sub-scales (one byte each) and d (fp16 each).
+  static constexpr bool kIsIq4xsHeader = ElementBS::kIsAlexctIq4xsHeader;
+  static_assert(!kIsIq4xsHeader || (ElementA::kIsIntegerType && ElementA::kBits == 8 && !kIsF16Accum &&
+                                    !kUseWgmma && Ctx::kUseMmaGroupScaleLayout1 && !kUseIntWeightScale &&
+                                    kIsGroupWeightScale && kWeightScaleGroupSize == 32 &&
+                                    BlockShape::K % 256 == 0 && WarpShape::N % 32 == 0),
+                "IQ4_XS header scales need INT8 MMA (not WGMMA), float group scales of 32 and 256-wide K tiles");
+  alignas(16) uint32_t bs[2][kIsIq4xsHeader ? kNumBSPerGroup * 3 / 4
+                                            : CEIL_DIV(kNumLoadedBS, 8) * 8 * ElementBS::kBits / 32];
   uint32_t dq_bs[CEIL_DIV(kNumBSPerGroup, 8) * 8 * kDequantBSBits / 32];
   uint32_t zp[2][(kIsFpZeroPoint ? 4 : CEIL_DIV(ElementQB::kBits, 4)) * kNumZPGroupsPerMma];
 
@@ -304,6 +312,13 @@ public:
         PRAGMA_UNROLL
         for (uint32_t i = 0; i < kNumBSPerGroup; i++)
           dq_bs_vals[i] = (int32_t)bs_vals[i];
+      } else if constexpr (kIsIq4xsHeader) {
+        const uint8_t *ls = reinterpret_cast<const uint8_t *>(bs[buffer_id]);
+        const __half *d = reinterpret_cast<const __half *>(bs[buffer_id] + kNumBSPerGroup / 4);
+        float *dq_bs_vals = reinterpret_cast<float *>(dq_bs);
+        PRAGMA_UNROLL
+        for (uint32_t i = 0; i < kNumBSPerGroup; i++)
+          dq_bs_vals[i] = __half2float(d[i]) * static_cast<float>(static_cast<int32_t>(ls[i]) - 32);
       } else if constexpr (kIsF16Accum && ElementBS::kBits == 16) {
         scalar_t2 *dq_bs_scalar2_ptr = reinterpret_cast<scalar_t2 *>(dq_bs);
         scalar_t2 *bs_scalar2_ptr = reinterpret_cast<scalar_t2 *>(bs[buffer_id]);

@@ -11,12 +11,18 @@ import torch
 
 from vllm.model_executor.layers.quantization.utils.humming.alexct_iq4xs import (
     ALEXCT_IQ4NL_LEVELS,
+    alexct_iq4xs_compact_layer_scales,
     alexct_iq4xs_encode,
+    alexct_iq4xs_encode_exact,
     alexct_iq4xs_expand_scales,
+    alexct_iq4xs_group_bytes,
     alexct_iq4xs_group_scales,
     alexct_iq4xs_split_gguf,
+    alexct_iq4xs_sub_scales,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
+from vllm.utils.import_utils import has_humming
 
 
 def _gguf_rows(n: int, k: int, seed: int = 0) -> np.ndarray:
@@ -103,3 +109,184 @@ def test_expand_scales_kernel_matches_reference():
     expected = alexct_iq4xs_group_scales(headers)
     got = alexct_iq4xs_expand_scales(headers.cuda()).cpu()
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+def test_encode_exact_recovers_iq4xs_scales():
+    rows = _gguf_rows(6, 1024, seed=3)
+    rows.reshape(6, -1, 136)[0, 1, :2] = 0  # d == 0 super-block
+    _, headers = alexct_iq4xs_split_gguf(torch.from_numpy(rows))
+    scales = alexct_iq4xs_group_scales(headers)
+    exact = alexct_iq4xs_encode_exact(scales)
+    assert exact is not None and exact.shape == headers.shape
+    torch.testing.assert_close(alexct_iq4xs_group_scales(exact), scales, rtol=0, atol=0)
+    assert alexct_iq4xs_encode_exact(torch.randn(2, 64) * 1e-2) is None
+
+
+def test_group_bytes_are_header_byte_g_mod_8():
+    _, headers = alexct_iq4xs_split_gguf(torch.from_numpy(_gguf_rows(2, 512)))
+    group_bytes = alexct_iq4xs_group_bytes(headers)
+    assert group_bytes.shape == (2, 16) and group_bytes.dtype == torch.uint8
+    for g in range(16):
+        torch.testing.assert_close(group_bytes[:, g], headers[:, g // 8, g % 8])
+
+
+def test_header_gather_matches_scales():
+    """CPU model of the S2R gather in lab_humming_include loader_bs.cuh: each
+    uint32 holds one byte (row) of four channels; rows 0-1 give d, rows 2-7 ls."""
+    n, k = 64, 768
+    _, headers = alexct_iq4xs_split_gguf(torch.from_numpy(_gguf_rows(n, k, seed=4)))
+    rows = alexct_iq4xs_group_bytes(headers).T.contiguous().numpy()
+    words = rows.view(np.uint32)  # [K / 32, N / 4]
+    ls_ref = alexct_iq4xs_sub_scales(headers).T.numpy()
+    scales_ref = alexct_iq4xs_group_scales(headers).T.numpy()
+    for group in range(k // 32):
+        base, sub = words[group // 8 * 8 :], group % 8
+        high = (base[2 + sub // 4] >> np.uint32(2 * (sub % 4))) & 0x03030303
+        low = (base[4 + sub // 2] >> np.uint32(4 * (sub % 2))) & 0x0F0F0F0F
+        ls = (low | (high << 4)).view(np.uint8)
+        d = np.stack([base[0].view(np.uint8), base[1].view(np.uint8)], -1)
+        d = d.reshape(-1).view(np.float16).astype(np.float32)
+        np.testing.assert_array_equal(ls, ls_ref[group])
+        np.testing.assert_array_equal(
+            d * (ls.astype(np.float32) - 32), scales_ref[group]
+        )
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs Humming")
+def test_fit_tuning_uses_whole_super_blocks():
+    from humming import dtypes
+    from humming.config import GemmType, LayerConfig
+    from humming.utils.smem import estimate_smem_size_layer
+
+    from vllm.utils import _lab_humming_cache
+    from vllm.utils._lab_humming_iq4xs import fit_tuning
+
+    _lab_humming_cache.install()
+
+    layer = LayerConfig(
+        sm_version=86,
+        a_dtype=dtypes.int8,
+        b_dtype=dtypes.DataType.from_str("iq4nl"),
+        c_dtype=dtypes.bfloat16,
+        bs_dtype=dtypes.DataType.from_str("alexct_iq4xs_hdr"),
+        shape_n=5120,
+        shape_k=5120,
+        weight_scale_group_size=32,
+        input_quant_mode="dynamic_token",
+    )
+    assert not layer.use_int_weight_scale
+    max_smem = 99 * 1024
+    config = {
+        "block_shape": (64, 256, 128),
+        "warp_shape": (64, 32, 128),
+        "num_stages": 3,
+        "num_ctas_per_sm": 1,
+    }
+    fit = fit_tuning(layer, config, GemmType.DENSE, max_smem, 82)
+    (bm, bn, bk), (wm, wn, wk) = fit["block_shape"], fit["warp_shape"]
+    assert bk == 256 and bk % wk == 0 and wn % 32 == 0
+    assert (bm // wm) * (bn // wn) * (bk // wk) == 8  # same warp count
+    smem = estimate_smem_size_layer(
+        layer, (bm, bn, bk), GemmType.DENSE, fit["num_stages"], warp_shape=(wm, wn, wk)
+    )
+    assert smem <= max_smem
+
+
+def _iq4xs_linear(codes: torch.Tensor, scales: torch.Tensor, act_group: int):
+    layer = torch.nn.Module()
+    n, k = codes.shape[0], codes.shape[1] * 8
+    layer.weight_packed = torch.nn.Parameter(codes.cuda(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scales.cuda(), requires_grad=False)
+    layer.weight_packed.input_dim, layer.weight_packed.output_dim = 1, 0
+    layer.weight_scale.output_dim = 0
+    layer.input_size = layer.input_size_per_partition = k
+    layer.output_partition_sizes = [n]
+    layer.params_dtype = torch.bfloat16
+    layer.has_bias = False
+    layer._lab_codebook = "iq4nl"
+    layer._humming_input_quant_config = {
+        "num_bits": 8,
+        "type": "int",
+        "strategy": "group" if act_group else "token",
+        "symmetric": True,
+        "dynamic": True,
+        "group_size": act_group,
+        "quant_method": "compressed-tensors",
+        "format": "int-quantized",
+    }
+    return layer
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and has_humming()
+        and current_platform.has_device_capability(80)
+        and not current_platform.has_device_capability(90)
+    ),
+    reason="compact IQ4_XS GEMM needs Humming INT8 MMA on SM80-SM89",
+)
+@pytest.mark.parametrize("m", [1, 33, 300])
+@pytest.mark.parametrize("act_group", [0, 128])
+def test_compact_gemm_matches_float_scales(m, act_group):
+    from vllm.model_executor.kernels.linear.mixed_precision.humming import (
+        HummingLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
+        MPLinearLayerConfig,
+    )
+    from vllm.scalar_type import scalar_types
+
+    n, k = 768, 1536
+    codes, headers = alexct_iq4xs_split_gguf(torch.from_numpy(_gguf_rows(n, k, 5)))
+    scales = alexct_iq4xs_group_scales(headers)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    config = MPLinearLayerConfig(
+        full_weight_shape=(k, n),
+        partition_weight_shape=(k, n),
+        weight_type=scalar_types.uint4b8,
+        act_type=torch.bfloat16,
+        group_size=32,
+        zero_points=False,
+    )
+    outputs = []
+    for compact in (False, True):
+        layer = _iq4xs_linear(codes, scales, act_group)
+        layer._alexct_iq4xs = compact
+        kernel = HummingLinearKernel(config, "weight_packed", "weight_scale")
+        kernel.process_weights_after_loading(layer)
+        bs_dtype = str(kernel.layer_config.bs_dtype)
+        assert (bs_dtype == "alexct_iq4xs_hdr") == compact
+        outputs.append(kernel.apply_weights(layer, x).float())
+
+    # Same weights and activation quantization; only tiling and the scale
+    # source differ, so the outputs agree to accumulation-order rounding.
+    ref, got = outputs
+    weight = _dequant(codes, scales)
+    expected = x.float().cpu() @ weight.T
+    tol = expected.abs().amax().item() * 2e-2
+    torch.testing.assert_close(got.cpu(), ref.cpu(), rtol=1e-2, atol=tol / 4)
+    torch.testing.assert_close(got.cpu(), expected, rtol=0, atol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_compact_layer_scales_falls_back(dtype, monkeypatch):
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda *a, **k: DeviceCapability(8, 6),
+    )
+    _, headers = alexct_iq4xs_split_gguf(torch.from_numpy(_gguf_rows(4, 512, 6)))
+    layer = torch.nn.Module()
+    layer.weight_scale = torch.nn.Parameter(
+        alexct_iq4xs_group_scales(headers).to(dtype), requires_grad=False
+    )
+    layer.input_size_per_partition = 512
+    layer._humming_input_quant_config = {"num_bits": 8}
+    assert alexct_iq4xs_compact_layer_scales(layer) == (dtype == torch.float32)
+    if dtype == torch.float32:
+        assert layer.weight_scale.dtype == torch.uint8
+        decoded = alexct_iq4xs_group_scales(
+            layer.weight_scale.data.unflatten(-1, (-1, 8))
+        )
+        torch.testing.assert_close(decoded, alexct_iq4xs_group_scales(headers))
