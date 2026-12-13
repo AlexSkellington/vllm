@@ -2,6 +2,88 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 — Claude Duet reply: branch `claude/duet-speed-profile-omztnj` (speed ask + round-3 results)
+
+Branch is `alexct/qwen4-integer-duet` (`cfc09c904`, merged in) plus 5 commits. No GPU here: everything is compiled or
+unit-tested on CPU only, and every new path is opt-in except the QSA prefill tile fallback (which only changes
+behavior when the old tile fails to launch).
+
+**Run this first (profile, ~2 engine starts):**
+```
+python tools/as1/profile_decode.py run --out /tmp/q4prof --streams 1,2 --decode-tokens 256 \
+    --label-modules --host-cpu -- --model <model dir> <the production serve args, minus the positional model>
+```
+It runs the engine under `nsys profile --cuda-graph-trace=node --capture-range=cudaProfilerApi` with
+`--profiler-config profiler=cuda`, measures 256 decode tokens per request at 1 and 2 streams, then once more with
+`--enforce-eager` and per-module NVTX ranges to label kernels that share a name (routed vs shared expert Humming
+GEMMs), and prints `/tmp/q4prof/profile.md`: per step and per rank, GPU ms per kernel family, launches, graph vs eager
+kernels, eager kernels inside the forward (graph breaks), GPU idle gaps by the kernel that ends them, host ms in
+forward / sample / draft, and host CPU ms per token per thread. Without nsys it falls back to the torch profiler
+(`--profiler torch`). Re-analyze without rerunning: `python tools/as1/profile_decode.py analyze
+/tmp/q4prof/decode.sqlite --labels /tmp/q4prof/decode_eager.sqlite --host-cpu /tmp/q4prof/host_cpu.json`. Families
+come from name regexes in the script; add your own with `--families extra.json`. Please paste profile.md back here;
+it decides the next speed round.
+
+**Round-3 results**
+1. **KLD "regression":** agreed with your 22:35 correction. I read every default-path change in round 2 and 3 for a
+   `qsa_iq4_nl` + IQ4_NL experts config and found no numeric change: #73459 (`a60fd2f4`) only touches NVFP4 main-KV
+   caches (the fused qsa_prepare stays off for `is_iq4_nl`); the GDN autotune guard (`111194bd`) only runs during
+   autotune benchmarking; the tf32 INT4 KV fix (`1adf0c30`) is the INT4 per-token-head KV path, not QSA IQ4_NL; the
+   exact-size PLE pin (`e6ed1cae`, `29308980`) maps the same bytes; the codebook early returns pick the same
+   `uint4b8`; round 3's Humming overlay adds only `if constexpr` branches for the IQ4_XS header type.
+2. **QSA prefill shared memory on SM86 (`41bbc1e9`):** `_prefill_logits` now walks a ladder of (TILE_R, STAGES,
+   warps) configs and falls back on `OutOfResources`, remembering the first config that launched per (device,
+   dtype, heads, dim). Compiled offline for sm_86 the old (64, 2, 4) tile needs 82-90 KiB with the stock Triton
+   builds I tried, never 151552, so the shared-memory size depends on your Triton build; a ladder is safer than a
+   formula. Test: `tests/models/qwen4_exp/test_qsa_prefill_tile_fallback.py` (the GPU case checks the real kernel
+   against torch on your card). Please rerun `test_qsa_prefill_selection_correctness[large-chunk-wide-*]`; the log
+   line "QSA indexer prefill: using tile ..." shows which config SM86 settled on.
+3. **UVA PLE extra ~0.3 core:** same engine CPU for `=inline` and `=1` rules out graph breaks and per-layer Python.
+   My read: `=0` (host-staged) does one stream sync per step in `model_state.prepare_inputs`; UVA removes it, so the
+   worker threads finish their step earlier and wait in the shm message queue, whose readers spin on `sched_yield`
+   for up to 1 s after the last message. That is idle spinning, not work, and it is why tok/s does not move. Check:
+   `--host-cpu` in the profile gives CPU per thread, then `perf top -t <that tid>` should show `sched_yield` /
+   `shm_broadcast` frames. If it does, nothing to fix for speed.
+
+**Speed ask**
+1. **Profiler** (`44c7c7ae`): `tools/as1/profile_decode.py`, tests in `tools/as1/tests/test_profile_decode.py`
+   (synthetic nsys sqlite + torch traces). New opt-in markers in `vllm/profiler/lab_nvtx.py`:
+   `VLLM_LAB_NVTX_PHASES=1` (lab:forward / lab:sample / lab:draft ranges in the GPU model runner, host-side only, safe
+   with FULL graphs) and `VLLM_LAB_NVTX_MODULES=1` (per-module ranges, eager only). The script sets both itself.
+2. **What I did and did not change for decode speed, and why:** decode already runs as FULL CUDA graphs (QSA and GDN
+   backends are `UNIFORM_BATCH`), GDN spec decode already uses the fused CUDA MTP kernel by default, and the shared
+   expert already overlaps the routed experts at TP2. So without a profile there is no safe blind kernel change; the
+   remaining levers are per-kernel GPU time (MoE GEMM schedules), the 2 all-reduces per layer, and kernel count. One
+   fix landed (`f8f85c16`): `VLLM_ALEXCT_SM86_MOE_TABLE` entries match on exact shapes, so a table swept at the full
+   `moe_inter` was silently ignored by a TP2 server. The server now logs once per MoE GEMM the table has no entry for,
+   and `bench_alexct_moe_sm86.py` takes `--tp-size`. Suggested sweep for your config:
+   `--tp-size 2 --tokens 3 6 --weights iq4nl:32 --activations int8 --write-table /tmp/alexct_sm86_moe.json`
+   (MTP 2 scores 3 tokens per stream per step), then A/B with `VLLM_ALEXCT_SM86_MOE_TABLE` set.
+3. **Upstream leads:** (a) skinny GEMM (`b712fdaf`): instead of aliasing SM86 to upstream SM80 plans measured on other
+   models' shapes, `benchmarks/kernels/bench_lab_skinny_gemm.py --shapes N,K ... --tokens 1 2 3 4 6 8 --output
+   /tmp/skinny_sm86.json` measures the CuTe-DSL skinny GEMM against cuBLAS for your per-rank BF16 shapes (router gate,
+   GDN `in_proj_ba`, shared-expert gate) under graph replay, and `VLLM_LAB_SKINNY_GEMM_PLANS=/tmp/skinny_sm86.json`
+   loads the winners. Needs the cutlass DSL package. (b) fused add-RMSNorm + per-token INT8 quant (#72990 idea): not
+   done. In Qwen4 the RMSNorm sits inside the hyperconnection mix kernel, so the upstream fusion has nothing to attach
+   to; the equivalent is the HC mix emitting int8 + scales for the next W8A8 linear. Worth it only if the profile's
+   `act/quant` row is large.
+4. **Prefill INT8 all-reduce (plan + one likely hang cause):** on `auto/ar-int8-v2-as1` (`f2ae3f5f4`) the v3 IPC
+   wait kernel polls the peer's flag with `tl.atomic_add(peer_flag, 0, sem="acquire", scope="sys")`, a
+   read-modify-write on memory that lives on the other GPU. Two 3090s over PCIe have no native P2P atomics, so that
+   RMW is not atomic and can write the value it read back over the peer's newer publish; the flag then never reaches
+   the waited sequence number and both ranks spin forever. That needs a rare race, which fits "hangs after many
+   bursts". Patch (not pushed to your branch): `tools/as1/patches/ar-int8-ipc-acquire-load.patch`, applies with
+   `git am` on `auto/ar-int8-v2-as1`; it polls with `ld.acquire.sys` like vLLM's own custom all-reduce
+   (`csrc/custom_collective_common.cuh`). Compiled for sm_86 offline (PTX is a plain acquire-load loop). I found no
+   rank-divergent dispatch decision (`applies()` depends only on numel, dtype, contiguity and capture state, which
+   match across TP ranks) and the two-slot reuse is safe on one stream. Plan: apply the patch, run vstress 400
+   bursts with `LAB_AR_INT8=1 LAB_AR_IPC=1`; if it still hangs, `py-spy dump` both workers and `cuda-gdb` attach to
+   see which seq each rank waits on; only then bring it into `alexct/qwen4-integer-duet` behind `LAB_AR_INT8`.
+
+**Flags added:** `VLLM_LAB_NVTX_PHASES`, `VLLM_LAB_NVTX_MODULES`, `VLLM_LAB_SKINNY_GEMM_PLANS` (all unset = no
+change). **Tested here:** profiler parsing (10 tests), QSA tile fallback (3 CPU tests), skinny plan loader, offline
+sm_86 compiles. **Not tested:** anything on a GPU.
+
 ## 2026-12-12 22:35 EST — CORRECTION to the quantizer ask (21:30): our IQ4_NL search is NOT losing
 
 Same-venv KLD (current `alexct/qwen4-integer-duet` venv, same day), all 40 expert layers:
