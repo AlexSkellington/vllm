@@ -111,7 +111,23 @@ def test_expand_scales_kernel_matches_reference():
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
-def test_encode_exact_recovers_iq4xs_scales():
+def _cuda_scalar_division(monkeypatch) -> None:
+    """Divide float32 tensors by Python numbers the way CUDA does: a multiply
+    by the float32 reciprocal, which is not always the exact quotient."""
+    true_div = torch.Tensor.__truediv__
+
+    def div(self, other):
+        if isinstance(other, (int, float)) and self.dtype == torch.float32:
+            return self * (torch.tensor(1.0) / torch.tensor(float(other)))
+        return true_div(self, other)
+
+    monkeypatch.setattr(torch.Tensor, "__truediv__", div)
+
+
+@pytest.mark.parametrize("cuda_division", [False, True])
+def test_encode_exact_recovers_iq4xs_scales(cuda_division, monkeypatch):
+    if cuda_division:
+        _cuda_scalar_division(monkeypatch)
     rows = _gguf_rows(6, 1024, seed=3)
     rows.reshape(6, -1, 136)[0, 1, :2] = 0  # d == 0 super-block
     _, headers = alexct_iq4xs_split_gguf(torch.from_numpy(rows))
@@ -150,6 +166,77 @@ def test_header_gather_matches_scales():
         np.testing.assert_array_equal(
             d * (ls.astype(np.float32) - 32), scales_ref[group]
         )
+
+
+class _StopAtTransform(Exception):
+    pass
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs Humming")
+@pytest.mark.parametrize("compact", [False, True])
+def test_compact_layer_config_without_gpu(compact, monkeypatch):
+    """The Humming linear kernel's layer config uses the header dtype for a
+    compact layer on SM86, with CUDA division semantics but no GPU."""
+    import contextlib
+
+    import humming.device
+    import humming.transform
+
+    from vllm.model_executor.kernels.linear.mixed_precision.humming import (
+        HummingLinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
+        MPLinearLayerConfig,
+    )
+    from vllm.scalar_type import scalar_types
+
+    class Sm86:
+        def __init__(self, index=0):
+            pass
+
+        index, name, is_ppu, sm_count = 0, "sm86", False, 82
+        sm_version, sm_major, sm_minor = 86, 8, 6
+        max_smem_size, max_threads_per_block = 101376, 1024
+
+    class Extension:
+        _DeviceInfo = Sm86
+
+    seen = {}
+
+    def transform(config, tensors, **kwargs):
+        seen["config"], seen["tensors"] = config, tensors
+        raise _StopAtTransform
+
+    _cuda_scalar_division(monkeypatch)
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda *a, **k: DeviceCapability(8, 6),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(humming.device, "_get_device_info_extension", lambda: Extension)
+    monkeypatch.setattr(humming.device, "get_device_index", lambda *a: 0)
+    monkeypatch.setattr(humming.transform, "DeviceInfo", Sm86)
+    monkeypatch.setattr(humming.transform, "transform_humming_tensors", transform)
+
+    n, k = 256, 512
+    codes, headers = alexct_iq4xs_split_gguf(torch.from_numpy(_gguf_rows(n, k, 5)))
+    layer = _iq4xs_linear(codes, alexct_iq4xs_group_scales(headers), 0, "cpu")
+    layer._alexct_iq4xs = compact
+    config = MPLinearLayerConfig(
+        full_weight_shape=(k, n),
+        partition_weight_shape=(k, n),
+        weight_type=scalar_types.uint4b8,
+        act_type=torch.bfloat16,
+        group_size=32,
+        zero_points=False,
+    )
+    kernel = HummingLinearKernel(config, "weight_packed", "weight_scale")
+    with pytest.raises(_StopAtTransform):
+        kernel.process_weights_after_loading(layer)
+    assert (str(seen["config"].bs_dtype) == "alexct_iq4xs_hdr") == compact
+    scale = seen["tensors"]["weight_scale"]
+    assert scale.dtype == (torch.uint8 if compact else torch.bfloat16)
 
 
 @pytest.mark.skipif(not has_humming(), reason="needs Humming")
@@ -192,11 +279,13 @@ def test_fit_tuning_uses_whole_super_blocks():
     assert smem <= max_smem
 
 
-def _iq4xs_linear(codes: torch.Tensor, scales: torch.Tensor, act_group: int):
+def _iq4xs_linear(
+    codes: torch.Tensor, scales: torch.Tensor, act_group: int, device: str = "cuda"
+):
     layer = torch.nn.Module()
     n, k = codes.shape[0], codes.shape[1] * 8
-    layer.weight_packed = torch.nn.Parameter(codes.cuda(), requires_grad=False)
-    layer.weight_scale = torch.nn.Parameter(scales.cuda(), requires_grad=False)
+    layer.weight_packed = torch.nn.Parameter(codes.to(device), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scales.to(device), requires_grad=False)
     layer.weight_packed.input_dim, layer.weight_packed.output_dim = 1, 0
     layer.weight_scale.output_dim = 0
     layer.input_size = layer.input_size_per_partition = k
