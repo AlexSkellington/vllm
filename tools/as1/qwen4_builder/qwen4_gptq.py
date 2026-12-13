@@ -337,10 +337,10 @@ def load_layer(cache, L):
         meta = json.loads(f.metadata()["meta"])
         keys = set(f.keys())
         for proj in ("gate_up", "down"):
-            packed = f.get_tensor(f"{proj}.idx")
+            packed = f.get_tensor(f"{proj}.idx").to(_DEV)      # Alex_C.T: resume on GPU (dequant grid lives on _DEV)
             idx = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
             get = (lambda k: f.get_tensor(k) if k in keys else None)
-            out[proj] = gptq.Result(idx, f.get_tensor(f"{proj}.scale"), get(f"{proj}.dh"), get(f"{proj}.ls"),
+            out[proj] = gptq.Result(idx, f.get_tensor(f"{proj}.scale").to(_DEV), get(f"{proj}.dh"), get(f"{proj}.ls"),
                                     {"fallback": f.get_tensor(f"{proj}.fallback").bool(),
                                      "count": f.get_tensor(f"{proj}.count")})
     return out, meta
@@ -492,6 +492,9 @@ def calibrate(args):
                 meta = meta or {}
                 meta["routed_output_rel_error"] = rel
                 log(f"layer {L}: routed output rel. error {rel:.4f}")
+            # Alex_C.T: free the fp32 + dequantized experts of this layer before the next hidden state is built
+            # (a 131072-token run OOMed a 24 GB 3090 here at layer 2: 4 GiB cat on top of ~18 GiB live)
+            wgu_q = wd_q = wgu = wd = r_gu = r_d = ref = None
             out = out.view(S, T, -1)
             h = torch.cat([combine(hyps[i], injs[i], out[b:b + args.batch_seqs])
                            for i, b in enumerate(range(0, S, args.batch_seqs))])
