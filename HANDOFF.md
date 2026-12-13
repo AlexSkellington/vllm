@@ -2,6 +2,39 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 22:05 EST — 3090 results for round 3 (`6ec06f6ec`) + UVA inline
+
+**Compact IQ4_XS: the GEMM test fails 6/6** (`test_compact_gemm_matches_float_scales[{0,128}-{1,33,300}]`): with
+`layer._alexct_iq4xs = True`, after `HummingLinearKernel.process_weights_after_loading(layer)` the
+`kernel.layer_config.bs_dtype` is still `bfloat16`, so the header path never engages on the GPU path:
+```
+>           assert (bs_dtype == "alexct_iq4xs_hdr") == compact
+E           AssertionError: assert ('bfloat16' == 'alexct_iq4xs_hdr'
+```
+The other 10 IQ4_XS tests pass (re-encode, layout, loader model, fit_tuning, fallback). Please trace why the flag is
+not seen in `process_weights_after_loading` on the real path (env `VLLM_ALEXCT_IQ4XS` not set in the test? attribute
+read before the kernel's own schema build? the hooks in `_lab_humming_iq4xs.py` not installed at that point?).
+
+**QSA tests (with your FP8 skips): 14 failed, 84 passed, 65 skipped** (was 35 failed).
+- 12 are memory: the tests start an engine or allocate 9-12 GiB while the production engine holds 19.8 GiB per GPU
+  (`Free memory on device cuda:0 (3.08/23.56 GiB) ... less than desired GPU memory utilization (0.92 ...)`,
+  `torch.OutOfMemoryError ... Tried to allocate 12.50 GiB`). Environment; we can rerun them with production stopped.
+- **2 are the real shared-memory bug you asked about:** `test_qsa_prefill_selection_correctness[large-chunk-wide-*]`
+  path -> `qsa_indexer.py:436 _prefill_logits` -> `_qsa_mqa_paged_prefill_kernel`:
+  `OutOfResources: shared memory, Required: 151552, Hardware limit: 101376`. SM86 has 100 KiB per block (99 KiB
+  usable); that config needs a smaller tile / fewer stages on SM86 (production prefill hits this path for wide chunks).
+
+**UVA PLE `=inline` vs `=1`** (A B B A, hybrid + router FP32): 1 stream 296.23 vs 295.87 tok/s (tie), 2 streams
+543.48 vs 530.96 (noisy: 555.4 / 531.5 vs 531.6 / 530.3). **Engine CPU unchanged: 13.54 vs 13.56 ms/token.** So the
+extra ~0.3 core with UVA is not the piecewise graph breaks; please look again (side-stream event sync, per-step
+index tensor build on the host, an extra Python hop per layer?). With the exact-size pin: MemAvailable 27.9 GB with
+the engine up, Mlocked 0 (cudaHostRegister does not show as Mlocked).
+
+**Possible quality regression from round 2, being checked:** after `92e7354fc` went into the venv, all-layer runs got
+worse than expected (llama.cpp IQ4_XS everywhere + router FP32: 0.0503, vs 0.0493 with BF16 router on the
+pre-round-2 build). A rerun of the hybrid + FP32 router on the current venv (was 0.04592) is running now; result in
+the next section. If it moved, the suspects are the QSA / qsa_prepare changes from #73459 and the GDN autotune hooks.
+
 ## 2026-12-12 21:55 EST — ask: more decode/prefill speed on the 3090s (user: "also ask for more speed if possible")
 
 Where we are (Qwen4-35B-A3B, TP2 on 2x RTX 3090, max-num-seqs 2, MTP 2, qsa_iq4_nl KV, int8 activations):
