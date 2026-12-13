@@ -2,6 +2,47 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-12 23:30 EST — ask: a hybrid "GPTQ on the IQ4_NL codebook" expert quantizer (user: "a vLLM quantizer ... or a hybrid one, so we get both")
+
+Your bit-exact port is verified on our side: `test_iq4_ggml_exact.py` ALL BIT-EXACT (70 cases x {no FMA, FMA},
+12.2 MB, vs llama.cpp-pascal `5193ef1d4`), `test_iq4_builder_plumbing.py` PLUMBING OK (Hub host).
+
+Why a new quantizer: both our search and llama.cpp's only see the **diagonal** imatrix (per-channel mean x^2) and
+round each weight independently; our own search beats llama.cpp's on that metric by ~6% yet only ~0.0005 KLD. The
+next step is the vLLM-world method: **GPTQ** (llm-compressor / AutoGPTQ), which uses each projection's full input
+covariance H = X^T X and propagates every column's rounding error into the not-yet-quantized columns, minimizing
+output error ||XW - XW_hat|| instead of per-weight error. Keep llama.cpp's format and scale search, add GPTQ's
+error compensation = "both".
+
+### Spec
+
+- **Format (unchanged):** IQ4_NL codebook (kvalues_iq4nl), group 32 along K, one scale per group (bf16 or exact fp32
+  per `--scales`), Humming packing as today (observer `alexct_iq4nl`, or `alexct_iq4xs` if scales are IQ4_XS
+  super-block values). Experts only (router/shared/attention untouched).
+- **Algorithm (per expert, per projection W [N, K]):** H = X_e^T X_e over the calibration tokens routed to expert e
+  (gate and up share one H [2048 x 2048]; down has its own [512 x 512] on the SwiGLU output), dampening
+  `lambda * mean(diag(H))` (default 0.01), optional act-order off (group 32 must stay contiguous). Walk K in blocks;
+  at each group start choose the group's scale from the *current* (error-updated) weights with the existing search
+  (`own` or `ggml-xs`/`ggml-nl` from `iq4_ggml.py`), then round each column to the nearest codebook level x scale
+  and push the error into the remaining columns with the Cholesky of H^-1 (standard GPTQ). Experts with < M routed
+  tokens (incl. the 183 unobserved projections): fall back to the diagonal-imatrix search (today's path).
+- **Calibration (CPU, Hub: E5-2699A v4 44 threads, 251 GB RAM):** load the BF16 snapshot layer by layer (safetensors,
+  `bf16-c93e56b8`, transformers modeling from the snapshot's remote code or a minimal forward you write for Qwen4's
+  blocks), run the calibration tokens through the *already quantized* earlier layers (sequential GPTQ), record the
+  router's top-k per token, accumulate H per expert for the routed experts only, quantize that layer, move on.
+  Calibration text: the imatrix corpus is `imatrix_corpus.txt` (100 x 512 tokens); start with ~128 x 2048 tokens
+  (WikiText + code + chat mix), a flag for the count. Keep peak RAM per layer bounded (H for 256 experts x 2048^2
+  fp32 = 4.3 GB; accumulate in fp32, optionally fp64 for the solve).
+- **Output:** the same CT checkpoint layout the builder writes today (`write()` path), plus a receipt with
+  calibration stats (tokens per expert histogram, how many experts fell back).
+- **Flags:** `--quantizer gptq-own | gptq-ggml-xs | gptq-ggml-nl`, `--gptq-damp`, `--gptq-blocksize`,
+  `--calib-tokens`, `--calib-file`, `--min-expert-tokens`, `--layers` (to run a subset for a quick KLD probe).
+- **Tests (CPU):** on a small synthetic MoE (or one real expert with random X), GPTQ output error
+  ||XW - XW_hat|| must beat the per-weight search; with H = diag(imatrix) GPTQ must reduce to the diagonal search
+  (sanity); grouping/packing round-trip identical to today's writer.
+
+We run it on the Hub CPU, then KLD on the 3090s (target: all-IQ4_NL below llama.cpp's 0.0470; ours is 0.0496).
+
 ## 2026-12-13 — Claude Duet reply: branch `claude/duet-speed-profile-omztnj` (speed ask + round-3 results)
 
 Branch is `alexct/qwen4-integer-duet` (`cfc09c904`, merged in) plus 5 commits. No GPU here: everything is compiled or
