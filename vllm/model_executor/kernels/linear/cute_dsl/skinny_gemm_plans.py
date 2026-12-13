@@ -8,6 +8,10 @@ count; other token counts use `F.linear`. Entries are kept only where the
 skinny GEMM beats cuBLAS by more than 5% under CUDA graph replay.
 """
 
+import functools
+import json
+import os
+
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     shape_dynamic_skinny_gemm,
@@ -515,11 +519,33 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
 }
 
 
+# Alex_C.T lab: measured plans from benchmarks/kernels/bench_lab_skinny_gemm.py
+# for this device, merged over the built-in ones (e.g. SM86, which has none).
+LAB_PLANS_ENV = "VLLM_LAB_SKINNY_GEMM_PLANS"
+
+
+@functools.cache
+def _plans_for(capability) -> dict[tuple[int, int], SkinnyGemmPlan] | None:
+    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(capability)
+    path = os.environ.get(LAB_PLANS_ENV)
+    if not path or capability is None:
+        return plans
+    with open(path) as stream:
+        table = json.load(stream)
+    if tuple(table["capability"]) != tuple(capability):
+        return plans
+    lab = {
+        (entry["n"], entry["k"]): {
+            int(m): SkinnyGemmConfig(**config) for m, config in entry["tokens"].items()
+        }
+        for entry in table["plans"]
+    }
+    return (plans or {}) | lab
+
+
 def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:
     """Return the token-count plan for an `(N, K)` weight on this device."""
-    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability()
-    )
+    plans = _plans_for(current_platform.get_device_capability())
     if plans is None or not shape_dynamic_skinny_gemm.is_available():
         return None
     return plans.get((n, k))
