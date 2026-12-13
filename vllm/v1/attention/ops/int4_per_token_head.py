@@ -624,15 +624,24 @@ def _attn_packed(
             V_s0 = tl.where(sw_mask[:, None], V_s0, 0.0)
             V_s1 = tl.where(sw_mask[:, None], V_s1, 0.0)
 
-        # Fuse v per-(token, head) scale into P.  INT4 also subtracts
-        # the v-zero-point contribution from each stream once.
+        # Fuse v per-(token, head) scale into P.  INT4 subtracts the
+        # v-zero-point contribution sum(P * zp) from each stream once; it is
+        # only exact if it sees the same P as the MMA. TF32 MMA drops the low
+        # 13 mantissa bits of fp32 inputs (truncation on sm_80/86), which
+        # left a bias of ~2^-11 * zp * v_scale in every dim; the inverse RHT
+        # folds that per-row constant into output dim 0 (AS1 2026-12-12). So
+        # round P to TF32 here (to nearest) and feed both terms the same P.
         if DOT_MODE == 0:
-            P_v = (P * v_token_head_scales[None, :]).to(tl.float32)
+            P_v = P * v_token_head_scales[None, :]
+            P_v = ((P_v.to(tl.int32, bitcast=True) + 0x1000) & -8192).to(
+                tl.float32, bitcast=True
+            )
             Pv_zp_sum = tl.sum(P_v * v_zp[None, :], axis=1)
             acc_s0 += tl.dot(P_v, V_s0) - Pv_zp_sum[:, None]
             acc_s1 += tl.dot(P_v, V_s1) - Pv_zp_sum[:, None]
         else:
-            # Scale P by v_scale / tile max so fp16 P stays in [0, 1].
+            # Scale P by v_scale / tile max so fp16 P stays in [0, 1]; the
+            # correction uses the same fp16-rounded P as the MMA.
             v_max = tl.maximum(tl.max(tl.abs(v_token_head_scales)), 1.0e-30)
             P_v = (P * (v_token_head_scales * (1.0 / v_max))[None, :]).to(tl.float16)
             Pv_zp_sum = tl.sum(P_v.to(tl.float32) * v_zp[None, :], axis=1)
