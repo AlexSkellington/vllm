@@ -40,6 +40,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")   # Alex_C.T: --device cuda:N = nvidia-smi index N (never a production card by accident)
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")   # deterministic cuBLAS
+
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -113,6 +116,9 @@ class SafeTensorsMap:
         return (t.view(torch.bfloat16) if tdt is torch.bfloat16 else t).float()
 
 
+_DEV = torch.device("cpu")   # Alex_C.T 2026-12-13: --device (cuda runs the layer forward, H and GPTQ on a GPU)
+
+
 class ShardedRows(torch.nn.Module):
     """Stands in for the PLE n-gram nn.Embedding (~95 GiB in full): reads only the rows a forward asks for from the
     checkpoint shards '<prefix>.shard_{i}.weight' concatenated along dim 0 (transformers' Concatenate converter)."""
@@ -135,12 +141,12 @@ class ShardedRows(torch.nn.Module):
         uniq, inv = np.unique(flat, return_inverse=True)
         if uniq.size and uniq[-1] >= self.starts[-1]:
             raise IndexError("n-gram id beyond the checkpoint table")
-        out = torch.empty(uniq.size, self.dim)
+        out = torch.empty(uniq.size, self.dim, device="cpu")   # rows come from CPU memmaps
         shard = np.searchsorted(self.starts, uniq, side="right") - 1
         for s in np.unique(shard):
             sel = np.nonzero(shard == s)[0]
             out[torch.from_numpy(sel)] = self.st.rows(self.names[s], uniq[sel] - self.starts[s])
-        return out[torch.from_numpy(inv)].view(*ids.shape, self.dim)
+        return out[torch.from_numpy(inv)].view(*ids.shape, self.dim).to(_DEV)
 
 
 def text_config(snapshot):
@@ -165,7 +171,7 @@ def build_layer(tc, L, st):
         sd[name[len(prefix):]] = st.get(name, None)
     if layer.ple is not None:
         layer.ple.ple_embedding.ngram_embedding = ShardedRows(st, ple_prefix)
-    layer = layer.to_empty(device="cpu").float()
+    layer = layer.to_empty(device=_DEV).float()
     params = dict(layer.state_dict())
     computed = {k for k in params if k.startswith("ple.ple_embedding.") and k.split(".")[-1] in (
         "layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")}
@@ -313,6 +319,7 @@ def save_layer(cache, L, res, meta):
             out[f"{proj}.ls"] = r.ls.contiguous()
         out[f"{proj}.fallback"] = r.stats["fallback"].to(torch.uint8)
         out[f"{proj}.count"] = r.stats["count"]
+    out = {k: v.cpu().contiguous() for k, v in out.items()}
     tmp = cache / f".layer_{L:02d}.safetensors"
     save_file(out, tmp, metadata={"meta": json.dumps(meta)})
     os.replace(tmp, cache / f"layer_{L:02d}.safetensors")
@@ -359,6 +366,16 @@ def direct_projection(W, acc, chooser):
 
 
 def calibrate(args):
+    global _DEV
+    _DEV = torch.device(getattr(args, "device", "cpu"))
+    if _DEV.type == "cuda":
+        torch.cuda.set_device(_DEV)
+        torch.set_default_device(_DEV)
+    # Alex_C.T: same output on every device -> no TF32, highest fp32 matmul precision, deterministic kernels
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    torch.use_deterministic_algorithms(True, warn_only=True)
     tc = text_config(args.snapshot)
     st = SafeTensorsMap(args.snapshot)
     cache = Path(args.cache)
@@ -382,16 +399,16 @@ def calibrate(args):
     start = 0
     h = None
     if args.resume and state_file.is_file():
-        saved = torch.load(state_file)
+        saved = torch.load(state_file, map_location=_DEV)
         if saved["run"] != run_cfg:
             raise ValueError("cache was made with other settings; use a new --cache or drop --resume")
         start, h = saved["next_layer"], saved["h"]
         log(f"resuming at layer {start}")
     if h is None:
         emb = st.get(EMBED, torch.float32)
-        h = emb[ids].repeat(1, 1, tc.hc_count)                         # [S, T, hc * H]
+        h = emb[ids.cpu()].repeat(1, 1, tc.hc_count).to(_DEV)          # [S, T, hc * H]
         del emb
-    ctxs = [Context(tc, ids[b:b + args.batch_seqs]) for b in range(0, S, args.batch_seqs)]
+    ctxs = [Context(tc, ids[b:b + args.batch_seqs].to(_DEV)) for b in range(0, S, args.batch_seqs)]
     for L in range(start, last + 1):
         t0 = time.time()
         layer = build_layer(tc, L, st)
@@ -420,10 +437,10 @@ def calibrate(args):
                 for k in ("quantizer", "format"):
                     if meta["run"][k] != run_cfg[k]:
                         raise ValueError(f"layer {L} cache has {k}={meta['run'][k]}, asked {run_cfg[k]}")
-                wgu_q, wd_q = res["gate_up"].dequant(), res["down"].dequant()
+                wgu_q, wd_q = res["gate_up"].dequant().to(_DEV), res["down"].dequant().to(_DEV)
                 log(f"layer {L}: cached")
             elif quant or args.forward_unselected == "direct":
-                acc = gptq.HessianAccumulator(E, x.shape[-1])
+                acc = gptq.HessianAccumulator(E, x.shape[-1], device=_DEV)
                 acc.add(x, topi)
                 if quant:
                     r_gu = quantize_projection(args, L, "gate_up", wgu, acc, chooser)
@@ -432,7 +449,7 @@ def calibrate(args):
                 del acc
                 wgu_q = r_gu.dequant()
                 # down input: SwiGLU of the quantized gate/up
-                acc_d = gptq.HessianAccumulator(E, I)
+                acc_d = gptq.HessianAccumulator(E, I, device=_DEV)
                 flat = topi.reshape(-1)
                 order = torch.argsort(flat, stable=True)
                 tok = torch.arange(x.shape[0]).repeat_interleave(topi.shape[1])[order]
@@ -455,9 +472,9 @@ def calibrate(args):
                             "tokens_per_expert": {"min": int(cnt.min()), "median": float(cnt.float().median()),
                                                   "max": int(cnt.max()), "zero": int((cnt == 0).sum()),
                                                   "histogram_log2": np.bincount(
-                                                      np.floor(np.log2(cnt.numpy() + 1)).astype(int)).tolist()},
+                                                      np.floor(np.log2(cnt.cpu().numpy() + 1)).astype(int)).tolist()},
                             "fallback_experts": fb,
-                            "gptq_loss_sum": {p: float(np.nansum(r.stats["gptq_loss"].numpy()))
+                            "gptq_loss_sum": {p: float(np.nansum(r.stats["gptq_loss"].cpu().numpy()))
                                               for p, r in (("gate_up", r_gu), ("down", r_d))},
                             "damp_raised": {p: int((r.stats["damp"] > args.gptq_damp * 1.5).sum())
                                             for p, r in (("gate_up", r_gu), ("down", r_d))},
@@ -569,6 +586,7 @@ def add_args(p):
     p.add_argument("--refit", type=int, default=2)
     p.add_argument("--fma", action="store_true")
     p.add_argument("--threads", type=int, default=os.cpu_count())
+    p.add_argument("--device", default="cpu", help="cpu or cuda[:N]: layer forward, H and GPTQ on that device")
     p.add_argument("--resume", action="store_true", help="checkpoint the hidden state after each layer; resume")
     p.add_argument("--check-error", action="store_true", help="log each layer's routed-output relative error")
     p.add_argument("--save-final", type=Path, help=argparse.SUPPRESS)
