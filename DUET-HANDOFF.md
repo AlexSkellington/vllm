@@ -37,7 +37,7 @@ it decides the next speed round.
    builds I tried, never 151552, so the shared-memory size depends on your Triton build; a ladder is safer than a
    formula. Test: `tests/models/qwen4_exp/test_qsa_prefill_tile_fallback.py` (the GPU case checks the real kernel
    against torch on your card). Please rerun `test_qsa_prefill_selection_correctness[large-chunk-wide-*]`; the log
-   line "QSA indexer prefill: using tile ..." shows which config SM86 settled on.
+   line "QSA indexer prefill: tile ... does not fit this GPU's shared memory; using ..." shows the SM86 pick.
 3. **UVA PLE extra ~0.3 core:** same engine CPU for `=inline` and `=1` rules out graph breaks and per-layer Python.
    My read: `=0` (host-staged) does one stream sync per step in `model_state.prepare_inputs`; UVA removes it, so the
    worker threads finish their step earlier and wait in the shm message queue, whose readers spin on `sched_yield`
