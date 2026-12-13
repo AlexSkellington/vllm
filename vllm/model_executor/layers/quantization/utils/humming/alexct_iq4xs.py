@@ -97,7 +97,9 @@ def alexct_iq4xs_encode_exact(group_scales: torch.Tensor) -> torch.Tensor | None
     Scales that came from IQ4_XS (d * (ls - 32) in fp32, as the lab converter
     writes them) always have one: for the largest magnitude s = d * m, d = s / m
     is exact for the right m, and every other scale is then an integer multiple
-    of d. Runs at load time; it syncs with the device.
+    of d. Candidates are checked by multiplication only: CUDA divides by a
+    Python scalar as a multiply by its reciprocal, which is not exact. Runs at
+    load time; it syncs with the device.
     """
     scales = group_scales.float().unflatten(-1, (-1, 8))
     flat = scales.reshape(-1, 8)
@@ -109,11 +111,9 @@ def alexct_iq4xs_encode_exact(group_scales: torch.Tensor) -> torch.Tensor | None
         idx = todo.nonzero().squeeze(-1)
         if idx.numel() == 0:
             break
-        exact = peak[idx] / m
-        cand = exact.half().float()
+        cand = (peak[idx] / m).half().float()
         q = torch.round(flat[idx] / cand)
-        ok = (cand == exact).squeeze(-1) & (cand * q == flat[idx]).all(-1)
-        ok &= ((q >= -32) & (q <= 31)).all(-1)
+        ok = ((cand * q == flat[idx]) & (q >= -32) & (q <= 31)).all(-1)
         d[idx[ok]] = cand[ok].squeeze(-1).half()
         ls[idx[ok]] = (q[ok] + 32).int()
         todo[idx[ok]] = False
