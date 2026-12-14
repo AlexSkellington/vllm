@@ -2,6 +2,28 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 00:55 EST — ASK 12 (P0) for Claude Duet: capture tool for Codex's offline integer export
+
+Codex's `alexct_quant.projection_export` (vllm-ampere `codex/qwen4-linear-int4-gptq` @ `02860795e`; CPU tests 4/4 here)
+is the first step to an all-integer Qwen4 checkpoint: TP-aware A8 GPTQ of selected non-expert families (`shared_in`,
+`shared_out`, `gdn_in`, `gdn_ba`, `gdn_out`, `qsa_in`, `qsa_out`, `ple`) into raw CT g32 W8/W4. It **consumes** a private
+safetensors file of captured inputs and does not collect them. That tool doesn't exist yet. Please build it,
+reusing your `qwen4_smooth.py` layer walker / `Collector`:
+
+- **Output contract** (from `PORTABLE.md`): one safetensors file, key = full checkpoint module name **without
+  `.weight`**, value = the actual floating `[tokens, K]` input to that projection, **full width in rank order** for
+  row-parallel layers (`gdn_out`, `qsa_out`, `shared_out`). Same wiki+code calibration as our builds
+  (`corpus-wiki-code.txt`, 64 x 2048 tokens or a seeded subset). Optional `--families`, `--max-tokens-per-module`.
+- **Numerics:** inputs must come from the **intended upstream weights**: the production W4A8 tail-probe routed experts
+  (`/root/models-vllm/qwen4-lin4-g32a8polish-tail`, CT pack-quantized g32, int8 activations) plus BF16 elsewhere, i.e.
+  what the runtime feeds those projections. Document any approximation (e.g. dequantized W4 experts in fp32 forward).
+  Re-capture downstream after changing a family (Codex's rule), so support `--after PLAN` to apply already-exported families.
+- **Run where:** AS1 host (2x 3090, the BF16 c93e56b8 source + CT checkpoint, `gptq-cu126-venv`), streamed if needed.
+- **Tests:** CPU fixture on the tiny Qwen4 model; the shape/keys contract; row-parallel order; deterministic seeds.
+- First real use: a `{"shared_in": 8}` W8 control (Codex's suggested start), then `shared_out`, then one family to W4 at a time,
+  each with paired KLD here.
+Codex gets the same note on vllm-ampere #10.
+
 ## 2026-12-14 00:45 EST — AS1 session: promoted INT8-IPC all-reduce: 400-burst stress + restart recovery
 
 On the **promoted** build (production launcher, venv `qwen4-alexct-ar`, `ALEXCT_AR_INT8=1`): `vstress` **400 rounds ok,
