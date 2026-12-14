@@ -11,7 +11,8 @@ and F32 tensors.
   gptq        GPTQ of the GGUF's IQ4 tensors beats the source GGUF's own (direct-search) IQ4 on held-out tokens
   gguf        output GGUF: same tensors, names and types; non-IQ4 tensors byte-identical; IQ4 tensors = the cache
   identity    same CPU: rerun, --stream and --devices cpu,cpu give bit-identical caches and hidden states
-  layout      a GGUF from another checkpoint is refused; fused ffn_gate_up_exps = separate gate/up results
+  layout      a GGUF from another checkpoint is refused; fused ffn_gate_up_exps = separate gate/up results;
+              ffn_gate_inp_shexp is written 1-D Q8_0, as llama.cpp squeezes it
 
   python tools/as1/alexct_gptq/test_alexct_gptq.py"""
 
@@ -158,10 +159,10 @@ def convert(model, merged, fused):
 def qtype_for(name):
     """A production-like mix: IQ4_XS for most matrices, IQ4_NL for some, Q8_0 / F32 for the small ones."""
     s = name.split(".")[2] if name.startswith("blk.") else name
-    if s in ("attn_norm", "post_attention_norm", "ssm_conv1d", "ffn_gate_inp", "ffn_gate_inp_shexp", "ssm_beta",
+    if s in ("attn_norm", "post_attention_norm", "ssm_conv1d", "ffn_gate_inp", "ssm_beta",
              "ssm_alpha", "ssm_beta_alpha") or not name.startswith("blk."):
         return "F32"
-    if s in ("attn_k", "ffn_up_shexp"):
+    if s in ("attn_k", "ffn_up_shexp", "ffn_gate_inp_shexp"):
         return "Q8_0"
     if s in ("ssm_out", "attn_v", "ffn_down_exps", "ffn_down_shexp", "attn_gate"):
         return "IQ4_NL"
@@ -175,6 +176,8 @@ def write_source_gguf(path, arch, tensors):
     w.add_string("general.name", "tiny test")
     for name, t in tensors.items():
         q = qtype_for(name)
+        if name.endswith("ffn_gate_inp_shexp.weight"):
+            t = t.reshape(-1)                      # llama.cpp squeezes [1, K] to 1-D (as in the real pas8r8 GGUF)
         if q == "F32":
             w.add_tensor(name, t.numpy())
             continue
@@ -264,6 +267,8 @@ def test_model(d, moe):
     arch = "qwen35moe" if moe else "qwen35"
     src = d / f"{tag}.gguf"
     write_source_gguf(src, arch, convert(model, merged=not moe, fused=False))
+    if moe:                                       # the 1-D tensor that crashed the first real Qwen3.6 run
+        assert len(A.gguf_map.GGUFIndex(src).tensors["blk.0.ffn_gate_inp_shexp.weight"].shape) == 1
     rng = np.random.default_rng(7)
     toks = rng.integers(0, tc.vocab_size, size=(64, 64))
     np.save(d / "calib.npy", toks[:32].reshape(-1))

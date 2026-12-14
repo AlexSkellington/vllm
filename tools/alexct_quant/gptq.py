@@ -119,35 +119,32 @@ def inverse_cholesky(H, damp=0.01, dtype=torch.float64, retries=6, device=None):
     """Upper Cholesky factor of (H + damp * mean(diag H) I)^-1, batched [E, K, K]. Channels with zero diagonal
     (never seen) keep only the damping. If a matrix is not positive definite, its damping is raised x10 (recorded).
 
-    Alex_C.T 2026-12-14: same arithmetic as before, but at most two [E, K, K] matrices of `dtype` are alive at a time
-    (was five): the dense Qwen3.8 down_proj (K = 17408) needs 2 x 2.4 GB in float64 instead of ~10 GB. H may live on
-    another device (e.g. pinned CPU in low-VRAM mode): it is copied to `device` (default: H's own) one matrix at a time.
-    The result is bit-identical to the old version (tests/test_gptq.py)."""
+    Alex_C.T 2026-12-14: same arithmetic as before, done in place in one column-major [E, K, K] buffer of `dtype` (the
+    layout torch.linalg works in, so no hidden layout copies): the factorization, cholesky_inverse and the upper
+    factorization all write into it. Peak = that buffer + cholesky_inverse's own working copy on CUDA (two matrices;
+    the out-of-place chain held three): the dense Qwen3.8 down_proj (K = 17408) needs 4.5 GiB in float64 instead of
+    6.8. H may live on another device (e.g. pinned CPU in low-VRAM mode): it is copied in, one matrix at a time.
+    The result (values and column-major layout) is bit-identical to the out-of-place chain (tests/test_gptq.py)."""
     E, K, _ = H.shape
     dev = H.device if device is None else torch.device(device)
-    lam = torch.full((E,), float(damp), dtype=dtype, device=dev)
-    used = lam.clone()
+    used = torch.full((E,), float(damp), dtype=dtype, device=dev)
+    B = torch.empty_strided((E, K, K), (K * K, 1, K), dtype=dtype, device=dev)
+    info = torch.empty(E, dtype=torch.int32, device=dev)
     mean = None
     for _ in range(retries):
-        Hd = H.to(device=dev, dtype=dtype, copy=True)
-        dd = torch.diagonal(Hd, dim1=-2, dim2=-1)
+        B.copy_(H)
+        dd = torch.diagonal(B, dim1=-2, dim2=-1)
         if mean is None:
             mean = dd.mean(-1).clamp(min=torch.finfo(dtype).tiny)
         dd += (used * mean).unsqueeze(-1)
-        L, info = torch.linalg.cholesky_ex(Hd)
-        del Hd, dd
+        torch.linalg.cholesky_ex(B, out=(B, info))
         bad = info != 0
         if not bad.any():
-            Hinv = torch.cholesky_inverse(L)
-            del L
-            U, info2 = torch.linalg.cholesky_ex(Hinv, upper=True)
-            del Hinv
-            if not (info2 != 0).any():
-                return U, used
-            bad = info2 != 0
-            del U
-        else:
-            del L
+            torch.cholesky_inverse(B, out=B)
+            torch.linalg.cholesky_ex(B, upper=True, out=(B, info))
+            bad = info != 0
+            if not bad.any():
+                return B, used
         used = torch.where(bad, used * 10, used)
     raise RuntimeError(f"Hessian not positive definite after damping x10^{retries}")
 
