@@ -220,6 +220,7 @@ class Adapter:
             Hs = eng.hessian(Hd)
             for b, _ in batches:
                 eng.add(Hs, layer.input_layernorm(hb(b)))
+            Hs = eng.park(Hs)
             eng.dense(st["attn_in"], Hs, get)
             del Hs
         # attn_out: H of the out-projection input (forward stopped there)
@@ -239,6 +240,7 @@ class Adapter:
                         pass
             finally:
                 hook.remove()
+            Hs = eng.park(Hs)
             eng.dense(st["attn_out"], Hs, get)
             del Hs
         # attention with the quantized weights -> h_mid; MLP input
@@ -266,6 +268,7 @@ class Adapter:
         names = ("mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight")
         orig = {k: get(k).to(plan.home, copy=True) for k in names} if eng.args.check_error else None
         if Hm is not None:
+            Hm = eng.park(Hm)
             eng.dense(st["mlp_in"], Hm, get)
         del Hm
         norm = (lambda b: layer.post_attention_layernorm(h_mid[b:b + bs].to(P)))   # noqa: E731
@@ -274,6 +277,7 @@ class Adapter:
             for b, _ in batches:
                 m = norm(b)
                 eng.add(Hs, mlp.act_fn(mlp.gate_proj(m)) * mlp.up_proj(m))
+            Hs = eng.park(Hs)
             eng.dense(st["mlp_down"], Hs, get)
             del Hs
         err = [0.0, 0.0]
@@ -302,6 +306,7 @@ class Adapter:
             Hs = eng.hessian(Hd)
             for c in chunks:
                 eng.add(Hs, c)
+            Hs = eng.park(Hs)
             eng.dense(st["mlp_in"], Hs, get)
             del Hs
         _, topw, topi = mlp.gate(x)
@@ -330,6 +335,7 @@ class Adapter:
             Hs = eng.hessian(sh.intermediate_size)
             for c in chunks:
                 eng.add(Hs, sh.act_fn(sh.gate_proj(c)) * sh.up_proj(c))
+            Hs = eng.park(Hs)
             eng.dense(st["shexp_down"], Hs, get)
             del Hs
         out = moe.routed_output(plan, x, routing, wgu_q, wd_q, act)
@@ -369,6 +375,6 @@ class Adapter:
             return round(base + (0 if stream else hidden + experts), 2)
         I = tc.intermediate_size
         mlp = 3 * I * H * f
-        solve = I * I * f * 5 + I * H * f * 3                                    # H fp32 + 2 fp64, W / W1 / U
+        solve = I * I * f * (4 if stream else 5) + I * H * f * 3       # 2 fp64 (+ H fp32 unless parked), W / W1 / U
         base = max(attn, gdn) + mlp + solve + scores + slab
         return round(base + (0 if stream else hidden), 2)
