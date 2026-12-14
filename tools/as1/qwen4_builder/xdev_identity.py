@@ -7,7 +7,9 @@ output on every device, streamed or resident, on one GPU or several?
   run SNAPDIR SETUP OUT    calibrate them with SETUP, print SHA-256 of every cached layer tensor (codes, scales,
                            headers) and of the final hidden state as JSON lines to OUT. SETUP:
                              cpu | cuda:0               one device, weights resident on it
-                             cuda:0+stream              low-VRAM mode (hidden state and experts in pinned CPU memory)
+                             cuda:0+stream              low-VRAM mode (hidden state, experts, finished Hessians and,
+                                                        during each dense solve, the rest of the layer in pinned
+                                                        CPU memory)
                              cuda:0+cap6                --max-gpu-gb 6 (streams if the estimate is above 6 GiB)
                              cuda:0,cuda:1              expert batches split over two same-model GPUs (+stream works)
                            Mixed GPU models are refused (cuda:0,cuda:1 on a 3090 + P5000 box raises).
@@ -69,7 +71,6 @@ def _sha(v):
 
 
 def run(snapdir, setup, out):
-    import torch
     from safetensors import safe_open
     import test_alexct_gptq as g
     import test_qwen4_gptq as t
@@ -87,6 +88,8 @@ def run(snapdir, setup, out):
     rows = []
     for model, quantizer, cache, fn in jobs:
         h = fn(cache)
+        peaks = {f.stem: json.loads(f.read_text()).get("peak_gpu_gib") for f in sorted(cache.glob("layer_*.json"))}
+        print(f"{setup} {model} {quantizer}: peak GPU GiB per layer {peaks}")
         rows.append({"m": model, "q": quantizer, "file": "final", "tensor": "h", "sha": _sha(h)})
         for f in sorted(cache.glob("layer_*.safetensors")):
             with safe_open(f, framework="pt") as st:

@@ -129,8 +129,15 @@ class Adapter:
         return self.st.get(self.embed, _F32)[ids]
 
     def contexts(self, ids, bs, dev):
+        """One Context per batch shape, shared: positions and masks depend only on (B, T), and the causal mask alone
+        is B x T x T fp32 (64 x 2048 tokens would hold 1 GiB of identical masks on the GPU)."""
         rot = self.rot_cls(config=self.tc).to(dev)
-        return [Context(self.tc, ids[b:b + bs].to(dev), rot) for b in range(0, ids.shape[0], bs)]
+        made = {}
+        for b in range(0, ids.shape[0], bs):
+            n = min(bs, ids.shape[0] - b)
+            if n not in made:
+                made[n] = Context(self.tc, ids[b:b + n].to(dev), rot)
+        return [made[min(bs, ids.shape[0] - b)] for b in range(0, ids.shape[0], bs)]
 
     # ------------------------------------------------------------------------------------------------ GGUF layout
 
@@ -375,6 +382,8 @@ class Adapter:
             return round(base + (0 if stream else hidden + experts), 2)
         I = tc.intermediate_size
         mlp = 3 * I * H * f
-        solve = I * I * f * (4 if stream else 5) + I * H * f * 3       # 2 fp64 (+ H fp32 unless parked), W / W1 / U
-        base = max(attn, gdn) + mlp + solve + scores + slab
-        return round(base + (0 if stream else hidden), 2)
+        fwd = max(attn, gdn) + mlp + I * I * f + scores + slab               # forward + H(down) accumulation
+        if stream:                      # solve with the rest of the layer offloaded: 2 fp64, W copies, down itself
+            return round(max(fwd, I * I * f * 4 + I * H * f * 4), 2)
+        solve = I * I * f * 5 + I * H * f * 3                                # H fp32 + 2 fp64, W / W1 / temp
+        return round(max(attn, gdn) + mlp + solve + scores + slab + hidden, 2)

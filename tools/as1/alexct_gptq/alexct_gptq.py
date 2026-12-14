@@ -67,8 +67,8 @@ def adapter_for(snapshot, weights=True):
 class Engine:
     """GPTQ calls for one layer: dense targets share one H; expert targets go through moe.quantize."""
 
-    def __init__(self, args, plan, choosers):
-        self.args, self.plan, self.choosers = args, plan, choosers
+    def __init__(self, args, plan, choosers, layer=None):
+        self.args, self.plan, self.choosers, self.layer = args, plan, choosers, layer
         self.results, self.receipt = {}, {}
 
     def hessian(self, k):
@@ -114,9 +114,11 @@ class Engine:
             r.stats["damp"], r.stats["gptq_loss"] = r.stats["damp"].cpu(), r.stats["gptq_loss"].cpu()
             return r, dq, time.time() - t0
 
-        for t, (r, dq, sec) in zip(targets, plan.run_batches(len(targets), job)):
-            t.scatter(dq, get)
-            self._record(t, r, sec)
+        keep = {n for t in targets for n, _ in t.parts}
+        with plan.offloaded(self.layer, keep):          # --stream: the rest of the layer waits in CPU memory
+            for t, (r, dq, sec) in zip(targets, plan.run_batches(len(targets), job)):
+                t.scatter(dq, get)
+                self._record(t, r, sec)
 
     def expert_receipt(self, routing):
         cnt = routing.count
@@ -289,7 +291,7 @@ def calibrate(args):
         if meta_c is not None and meta_c["run"]["quantizer"] != args.quantizer:
             raise ValueError(f"layer {L} cache is {meta_c['run']['quantizer']}, asked {args.quantizer}")
         targets, active, others = prepare_layer(args, index, ad, L, layer, get, cached, quant)
-        eng = Engine(args, plan, choosers)
+        eng = Engine(args, plan, choosers, layer)
         with torch.no_grad():
             h = ad.run_layer(eng, layer, ex, get, h, ctxs, active)
         del layer, ex

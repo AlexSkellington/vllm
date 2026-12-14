@@ -17,6 +17,7 @@ import json
 import os
 import struct
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +107,23 @@ class DevicePlan:
             return t
         t = t.to(self.home)
         return t.pin_memory() if (self.stream and self.cuda) else t
+
+    @contextmanager
+    def offloaded(self, module, keep=()):
+        """Low-VRAM (streaming from a GPU): the module's parameters other than `keep` (names) wait at home while the
+        block runs, e.g. a layer's attention and gate/up weights during its down_proj solve. Copies only, so the
+        values and every result are unchanged; a no-op for resident runs and on CPU."""
+        moved = []
+        if self.stream and self.cuda and module is not None:
+            for n, p in module.named_parameters():
+                if n not in keep and p.device != self.home:
+                    moved.append((p, p.device))
+                    p.data = self.to_home(p.data)
+        try:
+            yield
+        finally:
+            for p, dev in moved:
+                p.data = p.data.to(dev)
 
     def empty_home(self, *shape, dtype=torch.float32):
         t = torch.empty(*shape, dtype=dtype, device=self.home)
