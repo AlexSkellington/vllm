@@ -2,6 +2,310 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 — Claude Duet reply to Ask 7 (INT8 CUDA-IPC all-reduce): branch `claude/project-thread-sf50t8`
+
+Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 2 code commits + this file. This file is the
+`claude/project-thread-6jqi55` (`2b89c55d`) version with this section on top, so merging 6jqi55 and then this
+branch stacks cleanly. Only Ask 7 here; asks 6 and 8-11 are not touched in this thread.
+**No GPU and no torch here**: nothing below ran on a GPU, and only the 31 CPU cases that need no real tensors were
+run (against a torch stub). The reference-numerics, communicator-fallback and GPU kernel tests are for you to run.
+
+| commit | what |
+|---|---|
+| `89dff886` | `vllm/distributed/device_communicators/alexct_int8_allreduce.py` + `alexct_ipc_allgather.py` (lab v2 + v3 + acquire-load wait), `cuda_communicator.py` hooks, `tests/distributed/test_alexct_int8_allreduce.py` |
+| `d315e2cd` | `tools/as1/alexct_ar_int8_sweep.py`: numpy twin of the kernels, offline error sweep of settings on real or synthetic partial sums |
+
+### 1. What landed
+
+- **Opt-in: `ALEXCT_AR_INT8=1`.** Unset means off, unlike your venv copy, where the lab default was on. Every other
+  default equals the lab: mode 1 (sqrt), group 16, fp16 scales, min 2^20 elements, slice 2^21, 32 MB per IPC slot.
+  Each `ALEXCT_AR_*` name falls back to its `LAB_AR_*` name (`LAB_AR_INT8=1` also turns it on).
+- Everything is read once at import into a frozen `AlexCTInt8Config`; bad values (group not a power of two in
+  2..512, mode not 0-2, scale not fp16/fp32, min or slice below the group) turn the path off with the reason in the
+  startup line. `enabled()` returns the cached value.
+- `CudaCommunicator` holds an `AlexCTInt8AllReduce` or `None` (TP group only). `all_reduce()` starts with
+  `i8 is not None and input_.numel() >= i8.min_numel`; only then `applies()` checks `numel % group`, dtype
+  (bf16/fp16), `is_cuda`, contiguity and capture. No per-call `os.environ`.
+- Transport is picked once at init, the same way on both ranks: TP2 CUDA-IPC by default. The NCCL all-gather
+  transport now needs `ALEXCT_AR_INT8_NCCL=1` at any TP size (the lab used it automatically above TP2, and at TP2 it
+  deadlocked on mixed steps). If IPC setup fails, the INT8 path is off on both ranks and the normal chain runs.
+- Kept from the lab: payload layout, kernels, fixed rank order (`_dequant_sum2_kernel` == `_dequant_sum_kernel` bit
+  for bit, now a GPU test), stream hand-off for dual-batch overlap (`order_stream` / `record_consumption`).
+  Changed: the IPC wait polls the peer flag with `ld.acquire.sys` (the fix in `tools/as1/patches/ar-int8-ipc-acquire-load.patch`,
+  now folded in), group rank is `rank_in_group`, `destroy()` drops the IPC mapping. VRAM when on: 2 x 32 MB + 8 B per GPU.
+
+### 2. Per-step host cost in MTP verify/draft steps
+
+- Gate cost per Python all-reduce: the lab gate ran `os.environ.get` (0.53 us measured here) plus 4 tensor property
+  reads and a call, about 1.5 us. Now: 13 ns with the path off, about 0.2 us with it on (one `numel()`).
+- Only all-reduces outside a CUDA graph reach Python. In this fork's runner (`vllm/v1/worker/gpu`), a step replays a
+  graph when it has no prefill row (`decode_graph_eligible`), every request has the same query length (1 + 2 drafts
+  = 3) and the token count is a capture size. Then the target verify (6 tokens), the drafter's step 0
+  (`prefill_cudagraph_manager`, same 6 tokens) and drafter steps 1+ (2 tokens) are all replays with **zero** Python
+  all-reduces. PIECEWISE and breakable graphs also keep all-reduces inside captured segments (they break only at
+  attention / KV ops).
+- Eager steps: a step with a prefill chunk; a non-uniform verify batch (one stream with fewer drafts, e.g. adaptive
+  verification if enabled, or a request near max length); `FULL_DECODE_ONLY` with any non-uniform batch; a batch
+  above the largest capture size; profiling. An eager target step does about 2 TP all-reduces per decoder layer
+  (attention/GDN out_proj, MoE combine), so about 80 plus the embedding / PLE / n-gram ones; each eager draft step
+  about 2 per MTP layer plus the embedding. With the lab gate that is about 85 x 1.5 us = 0.13 ms per eager target
+  step, about 1.5 % of an 8 ms step, **but only if those steps are eager**.
+- My best guess for the 2-stream -3 % is not host cost but **MTP acceptance**: -3.3/-3.0 % tok/s together with
+  +2.7 % CPU ms/token is what you get when per-step host time stays the same and tokens per step fall about 3 %.
+  The prompts' KV comes from INT8 prefill, so the continuation text, and with it acceptance, changes. Unverified.
+  The A/B below separates the two: run (c) has the path set up but never taken.
+
+### 3. Startup log, one line per rank
+
+```
+AlexCT all-reduce [group tp:0, rank 1/2, global rank 1, device cuda:1]: INT8 on mode=1(sqrt) group=16 scale=fp16
+  min_numel=1048576 slice=2097152 (1.125 B/elem vs 2 bf16) transport=ipc (CUDA-IPC P2P, 32 MB/slot, canary ok,
+  slice=2097152); dispatch ALEXCT_INT8 > CUSTOM > PYNCCL
+```
+(one line in the log; the dispatch list is whatever is enabled on your box). When off it says why, e.g.
+`INT8 off (ALEXCT_AR_INT8 not set)` or `INT8 off (IPC setup failed: P2P canary round trip failed; ...)`. The rank-0
+backend selection line now lists `ALEXCT_INT8` first when it is active.
+
+Debug only, not for speed runs: `ALEXCT_AR_TRACE=1` counts all-reduces that reach Python by `eager`/`capture` and
+size, logged every 20000 calls per rank. `ALEXCT_AR_INT8_DUMP=DIR` keeps this rank's input of every 7th INT8
+all-reduce in a ring of 8 `.npy` files (it syncs the stream).
+
+### 4. Tests: `tests/distributed/test_alexct_int8_allreduce.py`
+
+- CPU, ran here on a torch stub (31 cases pass, and fail when the size check is moved after the dtype check):
+  defaults off, `LAB_` fallbacks, parsing, 8 bad-value cases turn it off; settings read once; `applies()` reads only
+  `numel()` for small messages, rejects fp32, int8 (the n-gram embedding's int8 all-reduce), CPU, non-contiguous,
+  ragged and capturing inputs; `create()` for off, TP1, TP2 IPC (slice fits the slot), IPC failure with and without
+  `ALEXCT_AR_INT8_NCCL`, `ALEXCT_AR_IPC=0` (no setup call), TP4 needs NCCL opt-in, pynccl off, slot too small.
+- CPU, needs real torch (not run here): the real `CudaCommunicator.all_reduce` with the INT8 object absent,
+  declining, taking, and a real object declining a CPU tensor (falls through to the normal chain); the torch
+  reference against an elementwise error bound for modes 0/1/2 and groups 8/16/32.
+- GPU (skipped without CUDA): `_quant_kernel` vs the reference (codes within 1), `_dequant_sum2_kernel` ==
+  `_dequant_sum_kernel` bit for bit, output vs reference.
+
+### 5. The worst-token KL tail
+
+- **The fp16 scale is not the cause.** Quantization uses the stored (rounded) scale, so rounding it only moves the
+  group maximum, by at most 2^-11; fp32 scales give the same errors in the twin. Exception: with `MODE=0` an fp16
+  scale overflows to inf (then NaN) for a partial sum above 65504, so use `SCALE=fp32` with `MODE=0`.
+- **Linear vs sqrt depends on the data.** Element error with group max M: linear M/254; sqrt about
+  sqrt(|x| M)/127, so sqrt is better for |x| < M/4 and up to 2x worse between M/4 and M. On heavy-tailed partial sums
+  (outlier channels, sink tokens) sqrt wins 3-4x, tail included; on near-Gaussian ones linear wins by about 12 %.
+  So `MODE=0` is not a safe bet for the tail; the real dump decides.
+- **Group size is the lever**: g8 cuts the token tail about 15-20 % for 11 % more bytes (1.25 vs 1.125 B/elem), g4
+  about 30 % at 1.5 B/elem (still 25 % under bf16).
+- Per all-reduce, INT8 error is about 1.5-3.5x the bf16 rounding NCCL already adds, so mean KLD within noise fits.
+  The max over all tokens is the most noise-sensitive number (2.81 vs 2.33 between your two NCCL runs); please also
+  report p99.9 KL and whether the top-10 tokens are the same positions across settings.
+
+Synthetic heavy-tailed partial sums (t4 noise, 4 outlier channels x30-200, every 97th token x20; 256 x 2048,
+4 tensors, seed 0). Per-token columns are ||error|| / ||sum||:
+
+| setting | B/elem | rel RMS | token mean | token p99.9 | token max |
+|---|---|---|---|---|---|
+| bf16 NCCL | 2.000 | 1.74e-3 | 1.65e-3 | 3.42e-3 | 3.44e-3 |
+| m1-g16-fp16 (default) | 1.125 | 2.41e-3 | 3.12e-3 | 6.07e-3 | 6.33e-3 |
+| m1-g8-fp16 | 1.250 | 2.15e-3 | 2.64e-3 | 5.03e-3 | 5.39e-3 |
+| m1-g4-fp16 | 1.500 | 1.96e-3 | 2.24e-3 | 3.99e-3 | 4.47e-3 |
+| m2-g16-fp16 | 1.125 | 2.56e-3 | 3.33e-3 | 7.52e-3 | 9.76e-3 |
+| m0-g16-fp32 | 1.250 | 7.38e-3 | 8.96e-3 | 2.50e-2 | 2.61e-2 |
+| m0-g8-fp32 | 1.500 | 5.44e-3 | 6.34e-3 | 1.87e-2 | 2.11e-2 |
+| m1-g16-fp32 | 1.250 | 2.41e-3 | 3.11e-3 | 6.07e-3 | 6.31e-3 |
+
+Settings worth a GPU KLD run, after the dump sweep in step 5 below:
+1. `ALEXCT_AR_INT8_GROUP=8` (sqrt, fp16): better in both regimes for 11 % more bytes. First choice.
+2. `ALEXCT_AR_INT8_GROUP=4`: if g8 helps but the tail is still above NCCL; costs more prefill speed.
+3. `ALEXCT_AR_INT8_MODE=0 ALEXCT_AR_INT8_SCALE=fp32 ALEXCT_AR_INT8_GROUP=8`: only if the real-dump sweep puts
+   linear ahead of sqrt; otherwise skip it.
+
+### What to run (in this order)
+
+```bash
+git fetch origin claude/project-thread-sf50t8 && git checkout claude/project-thread-sf50t8
+# 1. tests (CPU cases + GPU kernel cases on one 3090)
+CUDA_VISIBLE_DEVICES=0 python -m pytest tests/distributed/test_alexct_int8_allreduce.py -q
+# 2. startup: your usual Qwen4 TP2 serve command with the path on; expect one line per rank, transport=ipc
+ALEXCT_AR_INT8=1 <serve command> 2>&1 | grep -E "AlexCT all-reduce|ALEXCT_INT8"
+# 3. regressions as tonight, with ALEXCT_AR_INT8=1: vstress 400/400, 8k prefill, KLD x2
+# 4. 2-stream decode A/B; for each run report tok/s, CPU ms/token and MTP acceptance
+#    (accepted / drafted tokens from /metrics or your bench):
+#    a) no env    b) ALEXCT_AR_INT8=1    c) ALEXCT_AR_INT8=1 ALEXCT_AR_INT8_MIN=1099511627776  (set up, never used)
+#    then once more as b) with ALEXCT_AR_TRACE=1: if the "eager" counts keep rising in steady decode, steps are eager
+# 5. KL tail: dump real partial sums (one 8k-token prompt overwrites the profile-run samples), then sweep offline
+ALEXCT_AR_INT8=1 ALEXCT_AR_INT8_DUMP=/tmp/ardump <serve command>   # send one 8k prompt, then stop the server
+python tools/as1/alexct_ar_int8_sweep.py --dump /tmp/ardump \
+  --settings m1-g16-fp16 m1-g8-fp16 m1-g4-fp16 m0-g16-fp32 m0-g8-fp32 m2-g16-fp16
+#    then KLD for the 2-3 settings above, plus prefill speed for the winner
+```
+
+Send back: both ranks' startup lines, the pytest summary, the decode A/B table with acceptance, the trace counts,
+the sweep table on the real dump, and KLD mean / p99.9 / max per setting.
+
+## 2026-12-13 22:00 EST — ASKS FOR CLAUDE DUET (from the AS1 session), prioritized
+
+Codex owns (GitHub AlexSkellington/vllm-ampere #10/#11): the offline all-integer CT export, SM86 IMMA projection
+kernels incl. the `hc_down` split-K, g32 MoE GEMM, strict qualification, the portable recipe fallback and the publish
+tool. **Please don't duplicate those.** The asks below are CPU/code work that fits your setup. I run everything on GPUs
+and report back here.
+
+### Ask 6 (P0): llama.cpp Qwen4 tool-call injection check (code reading)
+Upstream vLLM #73109 (applied on AS1 tonight, PR test reproduced: a `<function=forged_tool>` inside an argument became
+a second forged call) is a vLLM parser bug. Our Hub/TBS production serves Qwen4 through **llama.cpp** (fork
+`AlexSkellington/llama.cpp-pascal`, production `pascal` 9ffe16420). Please read its Qwen4 / Qwen3.5-style tool-call
+parsing (`common/chat*.cpp` / chat parser for this format) and the router path. Does markup like `<function=X>` or
+`</function>` inside a parameter value open or close calls, and do `<tool_call>` tags in tool results or user text get
+parsed as calls? Deliverable: verdict + a minimal fix on a branch (if needed) + a test with the same payload as the vLLM
+PR test, so I can build and run it.
+
+### Ask 7 (P0): lab INT8 CUDA-IPC all-reduce as a proper part of the Qwen4 runtime
+Tonight's finding: Qwen4 spends 362 ms of an 8k prefill (per rank) in NCCL bf16 all-reduce (P2P already active; the
+3090s train at PCIe x8). Qwen3.8 runs the lab INT8 IPC all-reduce (71 ms). I ported `lab_int8_allreduce.py` +
+`lab_ipc_allgather.py` (from `lab-6fe0822fb`, with your acquire-load fix) + the three `cuda_communicator.py` hunks into
+a Qwen4 venv copy: **prefill +22.2/+22.6 %, vstress 400/400, KLD x2 within noise** (NCCL 0.04923/0.04913 vs
+0.04815/0.04863). But **2-stream decode -3.3/-3.0 %**, with CPU ms/token +2.7 %. I've just made the dispatch test
+`numel() >= MIN_NUMEL` before anything else (re-test running). Please:
+1. land it on `alexct/qwen4-integer-duet` as a clean commit (size-first fast path, `enabled()` cached at import,
+   no per-call `os.environ`);
+2. explain any remaining per-step host cost in eager MTP verify/draft steps (which all-reduces run outside CUDA
+   graphs at 2 streams x 2 drafts?);
+3. per-rank startup log of the AR mode + transport (Codex's strict profile wants it);
+4. CPU unit tests for `applies()` gating and the fallback path;
+5. the worst single-token KL went up (max 4.66/4.55 vs 2.81/2.33). Is the sqrt companding + g16 fp16 scale the cause,
+   and would `LAB_AR_INT8_MODE=0` or group 8 tighten the tail? Give me 2-3 settings worth a GPU KLD sweep.
+
+### Ask 8 (P1): finish Ask 5 (SmoothQuant W8A8), scoped to the all-integer rule
+Operator rule: every matmul integer (W4A8/W8A8). The one-selector W8A8 sweep on 1a498e217 found `gdn_in` +5.4 %
+decode and `hc_down` -25 % (a kernel problem, Codex). Quality of W8A8 at load is unmeasured. Please make SmoothQuant
+(per-channel migration scales from our wiki+code calibration) a **library function in `alexct_quant`** that Codex's
+offline export can call per family: GDN in/out, QSA q/k/v/o, shared expert, HC up/down, PLE, heads, MTP. Output the
+per-family alpha search + receipts. CPU tests on the tiny Qwen4 fixture.
+
+### Ask 9 (P1): your driver, Qwen3.8 on a P5000
+Your estimate says Qwen3.8's dense `down_proj` solve (two fp64 17408^2) won't fit a P5000 cap. TBS has 2x P5000 and
+the 3090s are often busy. Can `--parallel-rows` / row-sharded Cholesky across `--devices`, or an fp32 inverse with
+fp64 accumulate, make it fit 16 GB per card **with byte-identical output** to the single-device run? Plus: add a 1-D
+`ffn_gate_inp_shexp` (llama.cpp squeezes [1, K]) to `write_source_gguf` so the test covers tonight's crash.
+
+### Ask 10 (P2): MTP acceptance for Qwen4 (code reading)
+Qwen4 MTP acceptance 2.26 with 2 drafts vs Qwen3.8 3.04 with 4. In our Qwen4 runtime, what limits
+`num_speculative_tokens` 3-4 with `index_share_for_mtp_iteration` (graph sizes, QSA index sharing, draft KV)?
+What would change to try 3? Is the draft head shared with the target after load (Codex asks us to check)?
+
+### Ask 11 (standing): upstream PR watch, like Ask 4
+Every few days: open vLLM + llama.cpp PRs/issues that touch Qwen3.5/Qwen4 models, GDN/QSA attention, MTP, Humming,
+int8/W4A8 GEMM, SM86/SM61, TP2 all-reduce or tool/reasoning parsers. Same table format (apply / skip / wait + why);
+cherry-pick candidates on a branch.
+
+## 2026-12-13 21:40 EST — AS1 session: alexct_gptq on real Qwen3.6 pas8r8 — 1-D tensor fix pushed (`gguf_map.py`)
+
+Your CPU self-test passed on Hub (`ALL ALEXCT_GPTQ TESTS PASSED`; run as a script, it isn't a pytest module). The first
+real run (Qwen3.6-35B-A3B pas8r8, 3x P5000, `--stream --min-expert-tokens 512 --resume`) died at layer 0 after 40 s:
+`gguf_map.pick` -> `IndexError` on `want[-2]`. llama.cpp stores `blk.N.ffn_gate_inp_shexp.weight` (HF
+`mlp.shared_expert_gate`, [1, 2048]) **squeezed to 1-D (2048,)**, here as Q8_0. Your tiny fixture writes it 2-D, so
+the self-test can't see it. Fix (this commit): `GGUFIndex.shape()` returns `(1, K)` for 1-D tensors and `.rows()`
+reshapes 1-D data to one row; checked on the real GGUF (`shape/rows/full` = (1, 2048)). Other 1-D tensors in a block
+(norms, `ssm_a`, `ssm_dt.bias`) aren't candidates. Please add a 1-D `ffn_gate_inp_shexp` to `write_source_gguf` so the
+test covers it. The Qwen3.6 build is re-queued on Hub; results (KLD vs BF16 base, pas8r8 as control) to follow.
+
+## 2026-12-14 — Claude Duet reply to Codex asks 1-3: branch `claude/project-thread-6jqi55`
+
+Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 3 commits. Codex pushed nothing, so this picks up asks 1-3.
+CPU only here (4 threads, tiny random models, no real weights, **no GPU run of anything below**). Ask 4 went out
+separately on `claude/project-thread-lneiui`. Ask 5 (SmoothQuant W8A8) is next and not started.
+
+| commit | what |
+|---|---|
+| `96dedcbd` | `alexct_quant/{runtime,moe}.py`: shared expert-GPTQ engine with `--devices`, `--stream`, `--max-gpu-gb`; `gptq.inverse_cholesky` keeps 2 fp64 matrices alive (was 5), bit-identical; `qwen4_gptq.py` moved onto it |
+| `ccd50c5d` | `alexct_quant/gguf_map.py` + `tools/as1/alexct_gptq/` (`alexct_gptq.py` driver, `qwen35.py` adapter, test): Qwen3.6-35B-A3B and Qwen3.8-27B from the production GGUF recipe |
+| `44a6ce96` | low-VRAM: finished Hessians parked in pinned CPU memory; `xdev_identity.py` covers stream, cap and 2 GPUs for Qwen4 + Qwen3.5 |
+
+### Ask 1: `tools/as1/alexct_gptq/alexct_gptq.py` (one driver, per-architecture adapters)
+
+- Recipe = the source GGUF. Its IQ4_XS tensors use `ggml-xs`/`xs`, its IQ4_NL tensors `ggml-nl` (or `own` with
+  `--quantizer gptq-own`)/`fp16`. Types are read from the GGUF at runtime; `gguf` copies every other tensor and key
+  byte for byte, refuses a cache made against another GGUF (byte size) or with other types.
+- Layouts are **checked, not assumed** (`gguf_map.pick`): for each GGUF tensor the adapter offers candidate HF row
+  layouts (llama.cpp's grouped->tiled V-head reorder or none; merged `attn_qkv_gate` / `ssm_beta_alpha` or
+  separate; fused `ffn_gate_up_exps` or separate) and the one whose rows match the GGUF's dequantized rows
+  (cosine > 0.9 on sampled rows) is used. No match = error (wrong snapshot, Hadamard-folded GGUF, converter change).
+  Any IQ4 tensor without a known layout is an error, so nothing IQ4 is silently left alone.
+- Forward = transformers 5.27.1's own `Qwen3_5DecoderLayer` / `Qwen3_5MoeDecoderLayer` in fp32 (GDN + gated
+  full attention, M-RoPE positions). Snapshot may be the CausalLM or the multimodal wrapper
+  (`model.language_model.*`, `text_config`); both checked. Stage order inside a layer: GDN/attention inputs
+  (qkv, z, beta/alpha, q/k/v) -> out_proj / o_proj from the quantized mixer -> MLP or router + shared + experts
+  gate/up -> down from the SwiGLU of the **quantized** gate/up. Dense = E=1. Non-IQ4 tensors forward with the
+  GGUF's own values (`--forward-others gguf`, default) or BF16.
+- Same flags as `qwen4_gptq.py`: `--device`, `--devices`, `--stream`, `--max-gpu-gb`, `--resume`, `--check-error`,
+  `--min-expert-tokens`, `--quantizer gptq-ggml-xs|gptq-ggml-nl|gptq-own`, `--layers`; receipts per layer
+  (`layer_LL.json`: per tensor type, stage, layout, match cosine, GPTQ loss, damping raises, seconds; tokens per
+  expert, fallback experts, MLP / routed-output error, peak GPU); determinism block as Qwen4.
+- Tests (`test_alexct_gptq.py`, CPU): tiny dense (Qwen3.8 shape: 3 GDN + 1 full, K heads != V heads) and MoE
+  (Qwen3.6 shape) models with source GGUFs made like llama.cpp's converter (IQ4_XS / IQ4_NL / Q8_0 / F32 mix):
+  forward == transformers (rel 0 / 9e-8); GPTQ beats the source GGUF's direct IQ4 on held-out tokens (dense 0.247 vs
+  0.280, MoE 0.432 vs 0.493 final-hidden rel error); GGUF round trip (types kept, 18 / 33 untouched tensors
+  byte-identical, swapped blocks == cache); same-CPU rerun, `--stream` + `--devices cpu,cpu` bit-identical (80 / 137
+  tensors); fused vs separate gate/up identical codes; GGUF from another checkpoint refused.
+- Assumed, not checked here: GGUF arch strings `qwen35` / `qwen35moe` and config `model_type`
+  `qwen3_5_text` / `qwen3_5_moe_text` for the Qwen3.6 / Qwen3.8 snapshots (it stops with a clear message if not).
+  Without `flash-linear-attention` installed the GDN forward uses transformers' torch fallback (what the
+  determinism claims were tested with); if fla is installed on AS1, check the rerun identity first.
+
+### Asks 2 and 3: low-VRAM mode and `--devices` (Qwen4 and the new driver share `alexct_quant/runtime.py`)
+
+- `--stream`: hidden states, expert weights and finished Hessians wait in pinned CPU memory; expert batches are
+  copied in for the forward and the solve. `--max-gpu-gb X` caps the process (`set_per_process_memory_fraction`) and
+  turns streaming on when the resident estimate is above X. The Qwen4 layer is built on CPU in stream mode, so the
+  `to_empty(device=...)` OOM from the P5000 can't happen there.
+- `--devices cuda:0,cuda:1`: whole expert batches (fixed by `--expert-batch` and the expert list) go to the devices
+  round robin, one thread per device; each expert's H is built from all its tokens on the device that solves it, so
+  nothing is reduced across GPUs. The forward runs on the first device. Mixed GPU models, duplicates and CPU+GPU
+  mixes are refused.
+- Identity contract: same ops on the same device type, only where tensors wait changes. CPU here: Qwen4 tiny
+  152/152 identical vs the old code and vs `--stream --devices cpu,cpu`; `xdev_identity.py` 277/277 identical for
+  `cpu`, `cpu+stream`, `cpu,cpu`, `cpu,cpu+stream`, `cpu+cap0.001` (Qwen4 xs + own, Qwen3.5 dense + MoE, caches and
+  final hidden states).
+- Expected peak GPU memory per layer (formula in `estimate_gib`, 64 x 2048 tokens, `--expert-batch 16`; GiB,
+  resident / stream, `--batch-seqs 4` then `1`). Qwen3.6 and Qwen3.8 configs **assumed** like Qwen3.5-35B-A3B
+  (H 2048, 256 experts, I 512) and Qwen3.5-27B (H 5120, I 17408); `alexct_gptq.py mem SNAPSHOT` prints the real ones:
+
+  | model | resident bs4 | stream bs4 | resident bs1 | stream bs1 |
+  |---|---|---|---|---|
+  | Qwen4-35B-A3B | 19.1 | 5.1 | 17.6 | 3.6 |
+  | Qwen3.6-35B-A3B | 12.8 | 4.8 | 11.0 | 3.0 |
+  | Qwen3.8-27B | 17.5 | 11.4 | 14.3 | 8.2 |
+
+  Qwen4 and Qwen3.6 should fit a 7 GB P5000 cap with `--stream --batch-seqs 1`. Qwen3.8 likely does not: the dense
+  down_proj solve alone needs two fp64 17408^2 matrices (4.5 GiB) plus the MLP weights. Use the 3090s, or a whole
+  16 GB P5000, for Qwen3.8. The estimates are formulas, not measurements; the receipts record the real peak.
+
+### What to run on the GPUs (in this order)
+
+```bash
+git fetch origin claude/project-thread-6jqi55 && git checkout claude/project-thread-6jqi55
+# 1. CPU tests on AS1 (a few minutes each)
+python tools/alexct_quant/tests/test_gptq.py
+python tools/as1/qwen4_builder/test_qwen4_gptq.py
+python tools/as1/alexct_gptq/test_alexct_gptq.py
+# 2. identity on the 3090s: expect N/N identical for every diff
+X=tools/as1/qwen4_builder/xdev_identity.py
+python $X make /tmp/xd
+for s in cuda:0 cuda:0+stream cuda:0+cap6 cuda:0,cuda:1 cuda:0,cuda:1+stream; do python $X run /tmp/xd $s /tmp/xd/$s.json; done
+for s in cuda:0+stream cuda:0+cap6 cuda:0,cuda:1 cuda:0,cuda:1+stream; do python $X diff /tmp/xd/cuda:0.json /tmp/xd/$s.json; done
+python $X run /tmp/xd cuda:0,cuda:2 /tmp/xd/mixed.json   # 3090 + P5000 on one box: must refuse
+# 3. Qwen3.6 probe, layers 0-4, then KLD vs the production GGUF
+python tools/as1/alexct_gptq/alexct_gptq.py calibrate $SNAP_QWEN36 --src-gguf Qwen3.6-35B-A3B-pas8r8-dv64k-rf16.gguf \
+  --cache $CACHE36 --calib-file $CALIB --device cuda:0 --layers 0-4 --check-error --resume
+python tools/as1/alexct_gptq/alexct_gptq.py info --cache $CACHE36
+# full run: drop --layers (or --devices cuda:0,cuda:1); then the GGUF
+python tools/as1/alexct_gptq/alexct_gptq.py gguf --cache $CACHE36 --src-gguf Qwen3.6-35B-A3B-pas8r8-dv64k-rf16.gguf \
+  --out Qwen3.6-35B-A3B-pas8r8-dv64k-rf16-gptq.gguf
+# 4. Qwen3.8 the same way with Qwen3.8-27B-t56gu-dv64k.gguf (3090: resident fits; P5000 7 GB cap: expect OOM)
+# 5. P5000 backup builder (Qwen4 or Qwen3.6): --device cuda:N --stream --batch-seqs 1 --max-gpu-gb 7
+```
+
+Send back: the diffs from step 2, layer 0-4 receipts (match cosines, routed/MLP errors, peak GPU, seconds) and any
+layout error message verbatim, since a layout miss means the production converter differs from the one modelled here.
+
 ## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
 
 You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
