@@ -2,6 +2,130 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 — Claude Duet reply to Ask 10 (Qwen4 MTP 3-4 drafts): branch `claude/project-thread-auibew`
+
+Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 2 commits: `d5f09a9b` (opt-in flag + CPU test) and this section.
+Code reading only. **No GPU here, nothing below was run on a GPU or with real weights.** The asks section (6-11)
+lives on `claude/project-thread-6jqi55`, so merging both branches gives a top-of-file conflict in this file only.
+Line numbers are on this branch.
+
+### Short answer
+
+1. **Nothing in the code caps the draft count at 2.** MTP 3 and 4 already run as configured (you measured them).
+   Graphs, the QSA kernels and the state caches all size themselves from `num_speculative_tokens`.
+2. **The likely acceptance limiter is index sharing itself.** With `index_share_for_mtp_iteration` on, draft steps
+   1+ reuse step 0's top-k blocks **and step 0's query position**, so draft step k attends nothing after position P
+   (the last verified token): not the k-1 earlier draft tokens and not its own K/V row, although both are in the
+   cache. Step 1 misses 1 token, step 2 misses 2, step 3 misses 3. Qwen3.8's MTP layer is plain causal full
+   attention (`qwen3_5_mtp.py:109`), so its later steps see their own drafts. That fits 3.04 with 4 there vs a
+   flat gain past 2 here. **This is a hypothesis from the code, not measured.** The per-position acceptance A/B
+   below settles it.
+3. **Weights after load:** the draft uses the target's own embedding and LM head modules (same tensors). Everything
+   else is draft-only: `fc_embedding`, `fc_hidden`, both pre-FC norms, the MTP decoder layer (QSA + indexer + MoE with
+   its shared expert), and the MTP `hyper_connection_mixer`. The QSA top-k buffer is shared with the target too.
+
+### Where the code is
+
+**Index sharing (what draft steps 1+ attend)**
+- `vllm/models/qwen4_exp/nvidia/mtp.py:226-227` allocates `topk_positions_buffer` only when sharing is on;
+  `:304-314` `set_skip_topk` / `compact_topk_indices` keep each request's step-0 row and its position.
+- `vllm/v1/worker/gpu/spec_decode/mtp/speculator.py:34-39` turns sharing on; `:42-63` step 0 selects, steps 1+ reuse.
+- `vllm/models/qwen4_exp/nvidia/qsa.py:1135-1143`: with sharing, attention gets `positions_buffer` (step 0's
+  position) instead of the row's own logical position.
+- `vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py:251-284` (`qsa_selected_tokens`): a row attends its selected
+  blocks plus the causal tail **up to its position**. So the step-0 position cuts off everything after P.
+- `vllm/models/qwen4_exp/nvidia/qsa_indexer.py:256-257, 397-400`: with `skip_topk` the indexer still projects and
+  writes its caches every step; only the select kernel is skipped. So sharing saves one `qsa_select_paged_decode`
+  per draft step (1 MTP layer), not the whole indexer.
+- This is upstream's intended behaviour (`tests/models/qwen4_exp/test_qsa_reference.py:1031-1146` asserts the
+  step-0 position is kept). Upstream's AMD single-launch drafter does the opposite: it selects its own top-k at every
+  draft step and documents `num_speculative_tokens: 3` (`vllm/models/qwen4_exp/amd/specialized_decode/README.md:35,
+  86-89`). Whether Qwen4's MTP was trained with sharing is not visible from the code or this repo.
+- `mtp.py:370`: one MTP layer (`mtp_num_hidden_layers`) is reused for every step, same as Qwen3.8.
+
+**CUDA graphs (no limit at 3-4)**
+- Draft prefill graphs: `target_dependent_ar/speculator.py:42-53`, query length K+1 per request
+  (`vllm/config/vllm.py:786-802`).
+- Draft decode steps: FULL graphs only (`autoregressive/speculator.py:36-52`). QSA and the QSA indexer both support
+  in-graph metadata updates (`nvidia/qsa.py:205`, `common/qsa_indexer.py:653`, update at `:779-799`), so all K-1
+  draft steps replay as **one** graph (`autoregressive/speculator.py:276-289`). No extra host work per added step.
+- Target verify: `use_prefill_config` switches at `max_query_len > 1 + K` (`nvidia/qsa.py:829, 1179`), so K+1 rows
+  per request stay on the decode tile config.
+
+**State and KV (no limit at 3-4)**
+- Indexer raw-key ring = `next_power_of_2(compress_ratio + K)` and must divide the attention block size
+  (`common/qsa_indexer.py:939-950`). It only grows when C+K crosses a power of two (C=8: K=2..8 all give 16; C=4:
+  K=2..4 give 8, K=5 gives 16). Check `indexer_compress_ratio` in config.json if K=4 fails to start.
+- GDN and PLE conv states take K extra slots (`nvidia/model.py:913-965`); the fused GDN MTP decode kernel takes up to
+  16 tokens per request (`qwen_gdn_linear_attn.py:257`).
+
+**Weight sharing after load**
+- `vllm/v1/worker/gpu/spec_decode/eagle/utils.py:144-150` runs both share steps for MTP.
+- Embedding `:88-118`: `Qwen4ExpMTP` declares no `has_own_embed_tokens`, and with PP=1 `in_single_pp_stage()` is
+  false, so `_should_share` (`:20-42`) says share: the draft's `model.embed_tokens` is deleted and replaced by the
+  target's module. LM head `:45-77`: same, no `has_own_lm_head`, so the target's `lm_head` replaces the draft's.
+  The draft still builds and loads its own copies first (`mtp.py:203`, `:461-469`), so load peaks one table higher,
+  then frees them. A checkpoint `mtp.shared_head.head` (if any) is loaded and then dropped.
+- Top-k buffer `:163-172`: draft QSA layers point at the target's `topk_indices_buffer`.
+- Draft quantization = the target's quant config with MTP layer names remapped (`mtp/config.py:58-65`,
+  `mtp.py:124-177`). So the MTP layer's experts are in whatever format the checkpoint stores for `mtp.*`.
+
+### Cost of each extra draft step (why MTP 3 can lose at 2 streams even with good acceptance)
+
+Each draft step runs `fc_embedding` + `fc_hidden`, one full Qwen4 layer (QSA + indexer + routed MoE + shared expert),
+the HC mixer, and **the full-vocab LM head**. The LM head reads `vocab x hidden x 2 bytes / TP` per step. If
+Qwen4-35B-A3B has Qwen3.5's vocab (~248k) and hidden 2048 (assumed, check config.json), that is about 0.5 GB per rank
+per draft step, roughly 0.5 ms on a 3090. The target verify also grows: at 2 streams x (K+1) rows the MoE touches
+more distinct experts. A trimmed-vocab draft head (FR-Spec) exists on `qwen4-sm86` only, not on this branch.
+
+### What I changed (opt-in, off by default)
+
+`d5f09a9b`: `VLLM_ALEXCT_MTP_SHARED_TAIL=1` (read once at layer build). With sharing on, draft steps 1+ keep step 0's
+blocks but the causal tail runs to the step's own position, clamped one short of the end of step 0's open
+compressed group (past that, an unselected block would be expanded). Padding rows (-1) stay inert. Applies only to the
+split-K BF16 / FP8 / IQ4_NL readers (your IQ4_NL KV path); NVFP4 and HiSparse keep the old behaviour.
+- Code: `vllm/models/qwen4_exp/common/alexct_mtp_tail.py`, hook at `nvidia/qsa.py:1144-1156`.
+- Cost: three tiny elementwise ops on `num_reqs` rows inside the draft decode graph. Same selection cost as now.
+- Limit: within a group the tail is exact; across a group boundary the newest tokens are still missed. Turning
+  sharing off is the fully causal version (fresh selection each step) and needs no code.
+- Tests: `tests/models/qwen4_exp/test_alexct_mtp_tail.py`, CPU: compares against a Python model of
+  `qsa_selected_tokens` for C = 1, 2, 4, 8, 16 and k = 1..5 (same blocks expanded, step-0 tail kept, exact tail inside
+  the group), padding rows, flag default. Here it ran against a numpy stand-in for the 4 torch ops (no torch in this
+  sandbox: 7 passed; a deliberately broken version failed 5). Please run it with real torch.
+
+### What to run on AS1
+
+Keep your production serve args (`$ARGS` below) and change only the speculative config and env. Read the
+`Per-position acceptance rate` and `Mean acceptance length` lines the server logs (or
+`vllm:spec_decode_num_accepted_tokens_per_pos` on `/metrics`); per-position rates are what decide this.
+
+```bash
+git fetch origin claude/project-thread-auibew && git checkout claude/project-thread-auibew
+python -m pytest -q tests/models/qwen4_exp/test_alexct_mtp_tail.py        # CPU, seconds
+python -m pytest -q tests/models/qwen4_exp/test_qsa_reference.py -k "mtp"  # existing GPU tests, unchanged path
+
+S() { echo "{\"method\":\"mtp\",\"num_speculative_tokens\":$1,\"index_share_for_mtp_iteration\":$2}"; }
+# A. sharing on (today) vs off, K = 2, 3, 4. Same prompts, 1 and 2 streams.
+for k in 2 3 4; do
+  vllm serve $ARGS --speculative-config "$(S $k true)"   # run bench, save per-position rates + tok/s, stop
+  vllm serve $ARGS --speculative-config "$(S $k false)"
+done
+# B. sharing on + extended tail (only if A shows off > on at steps 2-3)
+VLLM_ALEXCT_MTP_SHARED_TAIL=1 vllm serve $ARGS --speculative-config "$(S 3 true)"
+# C. pick K by batch size (config only, untested here; may be refused at startup for this hybrid model)
+vllm serve $ARGS --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true,
+  "num_speculative_tokens_per_batch_size":[[1,1,3],[2,2,2]]}'
+```
+
+How to read it:
+- If off beats on at positions 2-3 by a lot, sharing is the limiter. Then off (or B, if it gets most of the gain
+  at no extra cost) is the setting to try with K=3, and a KLD check isn't needed (draft-only change, the target's
+  output distribution is unchanged by speculative decoding).
+- If on and off give the same per-position rates, the MTP head just predicts deep positions poorly, and the lever is
+  draft cost (LM head per step) or C (MTP 3 at 1 stream, 2 at 2 streams, from your +1.4 % / -2.7 %).
+
+Send back: per-position acceptance and tok/s for each run at 1 and 2 streams, plus any startup error verbatim.
+
 ## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
 
 You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
