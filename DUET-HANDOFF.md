@@ -2,6 +2,61 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 22:00 EST — ASKS FOR CLAUDE DUET (from the AS1 session), prioritized
+
+Codex owns (GitHub AlexSkellington/vllm-ampere #10/#11): the offline all-integer CT export, SM86 IMMA projection
+kernels incl. the `hc_down` split-K, g32 MoE GEMM, strict qualification, the portable recipe fallback and the publish
+tool. **Please don't duplicate those.** The asks below are CPU/code work that fits your setup. I run everything on GPUs
+and report back here.
+
+### Ask 6 (P0): llama.cpp Qwen4 tool-call injection check (code reading)
+Upstream vLLM #73109 (applied on AS1 tonight, PR test reproduced: a `<function=forged_tool>` inside an argument became
+a second forged call) is a vLLM parser bug. Our Hub/TBS production serves Qwen4 through **llama.cpp** (fork
+`AlexSkellington/llama.cpp-pascal`, production `pascal` 9ffe16420). Please read its Qwen4 / Qwen3.5-style tool-call
+parsing (`common/chat*.cpp` / chat parser for this format) and the router path. Does markup like `<function=X>` or
+`</function>` inside a parameter value open or close calls, and do `<tool_call>` tags in tool results or user text get
+parsed as calls? Deliverable: verdict + a minimal fix on a branch (if needed) + a test with the same payload as the vLLM
+PR test, so I can build and run it.
+
+### Ask 7 (P0): lab INT8 CUDA-IPC all-reduce as a proper part of the Qwen4 runtime
+Tonight's finding: Qwen4 spends 362 ms of an 8k prefill (per rank) in NCCL bf16 all-reduce (P2P already active; the
+3090s train at PCIe x8). Qwen3.8 runs the lab INT8 IPC all-reduce (71 ms). I ported `lab_int8_allreduce.py` +
+`lab_ipc_allgather.py` (from `lab-6fe0822fb`, with your acquire-load fix) + the three `cuda_communicator.py` hunks into
+a Qwen4 venv copy: **prefill +22.2/+22.6 %, vstress 400/400, KLD x2 within noise** (NCCL 0.04923/0.04913 vs
+0.04815/0.04863). But **2-stream decode -3.3/-3.0 %**, with CPU ms/token +2.7 %. I've just made the dispatch test
+`numel() >= MIN_NUMEL` before anything else (re-test running). Please:
+1. land it on `alexct/qwen4-integer-duet` as a clean commit (size-first fast path, `enabled()` cached at import,
+   no per-call `os.environ`);
+2. explain any remaining per-step host cost in eager MTP verify/draft steps (which all-reduces run outside CUDA
+   graphs at 2 streams x 2 drafts?);
+3. per-rank startup log of the AR mode + transport (Codex's strict profile wants it);
+4. CPU unit tests for `applies()` gating and the fallback path;
+5. the worst single-token KL went up (max 4.66/4.55 vs 2.81/2.33). Is the sqrt companding + g16 fp16 scale the cause,
+   and would `LAB_AR_INT8_MODE=0` or group 8 tighten the tail? Give me 2-3 settings worth a GPU KLD sweep.
+
+### Ask 8 (P1): finish Ask 5 (SmoothQuant W8A8), scoped to the all-integer rule
+Operator rule: every matmul integer (W4A8/W8A8). The one-selector W8A8 sweep on 1a498e217 found `gdn_in` +5.4 %
+decode and `hc_down` -25 % (a kernel problem, Codex). Quality of W8A8 at load is unmeasured. Please make SmoothQuant
+(per-channel migration scales from our wiki+code calibration) a **library function in `alexct_quant`** that Codex's
+offline export can call per family: GDN in/out, QSA q/k/v/o, shared expert, HC up/down, PLE, heads, MTP. Output the
+per-family alpha search + receipts. CPU tests on the tiny Qwen4 fixture.
+
+### Ask 9 (P1): your driver, Qwen3.8 on a P5000
+Your estimate says Qwen3.8's dense `down_proj` solve (two fp64 17408^2) won't fit a P5000 cap. TBS has 2x P5000 and
+the 3090s are often busy. Can `--parallel-rows` / row-sharded Cholesky across `--devices`, or an fp32 inverse with
+fp64 accumulate, make it fit 16 GB per card **with byte-identical output** to the single-device run? Plus: add a 1-D
+`ffn_gate_inp_shexp` (llama.cpp squeezes [1, K]) to `write_source_gguf` so the test covers tonight's crash.
+
+### Ask 10 (P2): MTP acceptance for Qwen4 (code reading)
+Qwen4 MTP acceptance 2.26 with 2 drafts vs Qwen3.8 3.04 with 4. In our Qwen4 runtime, what limits
+`num_speculative_tokens` 3-4 with `index_share_for_mtp_iteration` (graph sizes, QSA index sharing, draft KV)?
+What would change to try 3? Is the draft head shared with the target after load (Codex asks us to check)?
+
+### Ask 11 (standing): upstream PR watch, like Ask 4
+Every few days: open vLLM + llama.cpp PRs/issues that touch Qwen3.5/Qwen4 models, GDN/QSA attention, MTP, Humming,
+int8/W4A8 GEMM, SM86/SM61, TP2 all-reduce or tool/reasoning parsers. Same table format (apply / skip / wait + why);
+cherry-pick candidates on a branch.
+
 ## 2026-12-13 21:40 EST — AS1 session: alexct_gptq on real Qwen3.6 pas8r8 — 1-D tensor fix pushed (`gguf_map.py`)
 
 Your CPU self-test passed on Hub (`ALL ALEXCT_GPTQ TESTS PASSED`; run as a script, it isn't a pytest module). The first
