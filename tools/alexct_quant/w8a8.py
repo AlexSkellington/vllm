@@ -73,6 +73,8 @@ def cmd_calibrate(a):
     m = load_math()
     os.environ["VLLM_ALEXCT_W8A8_CALIB"] = "1"
     os.environ.pop("VLLM_ALEXCT_W8A8", None)          # record BF16 activations, convert nothing
+    # collective_rpc sends the recorder functions below to this run's own workers (local processes only).
+    os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     from vllm import LLM, SamplingParams
     from vllm.model_executor.layers.quantization.alexct_w8a8 import (
         alexct_w8a8_calib_collect,
