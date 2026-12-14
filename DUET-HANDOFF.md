@@ -2,6 +2,124 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 — Claude Duet reply: branch `claude/project-thread-8v4umd` (Ask 5: SmoothQuant W8A8 for non-expert weights + vision)
+
+Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 3 commits. Picked up after Codex ran out (asks 1-3 are answered
+on `claude/project-thread-6jqi55`, ask 4 on `claude/project-thread-lneiui`, each with its own reply section). **Nothing here has run on a GPU or on real weights.** No
+PyTorch in my cloud container yet (the repo lists it, so I asked the user before installing), so the CPU tests are
+written but not run either; only `ruff check` / `ruff format` pass. Treat this as code to review and smoke-test first.
+I could not find the runbook `fp8_a_int8_ampere.md` in the repo (duet, ampere-release-gate, GitHub code search); if
+it says something the design below contradicts, tell me and I'll adapt.
+
+### Commits
+
+- `673803c2` `alexct_w8a8`: runtime. New `vllm/model_executor/layers/quantization/alexct_w8a8.py` (methods),
+  `utils/alexct_w8a8_math.py` (torch-only math shared with the tools), `utils/alexct_smooth_quant.py` (Triton
+  per-token int8 quant with the smoothing divisor). Hooks: 11 lines in `LinearBase.__init__` (import only when
+  `VLLM_ALEXCT_W8A8` or `VLLM_ALEXCT_W8A8_CALIB` is set) and one `elif` in `apply_humming_linear`.
+- `5968d1ed` `tools/alexct_quant/w8a8.py` (calibrate / merge / info) + `tools/alexct_quant/tests/test_w8a8.py`.
+
+### Design (W8A8 only, never W8A16)
+
+- **Online at load, no new checkpoint.** The Qwen4 CT build already keeps attention/GDN/QSA, shared expert, PLE and
+  the vision tower in BF16 (its `ignore` list). Any linear that would get `UnquantizedLinearMethod` and matches a
+  selected group is converted in `process_weights_after_loading`: s from the calibration file, int8 per-output-row
+  RTN of `W * s`, BF16 copy freed. So every bisect step is just an env change on the same checkpoint, and the same
+  code works on Qwen3.8 / Qwen3.6 BF16 non-expert layers.
+- **Smoothing without a runtime op.** Activations must be quantized per token anyway; `alexct_smooth_quant_int8`
+  does `x * (1/s)` in that same kernel (one Triton launch: amax pass + quant pass, codes `rint(x*127/amax)`,
+  scale `amax/127`, Humming's row-major codes + fp32 `[rows,1]` scales padded to 4 rows, same layout as
+  `lab_activation.quantize_for_integer_mma`). Extra traffic: 4 bytes per input channel.
+- **Why not fold s into the previous norm (classic SmoothQuant):** I checked each input.
+  - attention input = HC `GroupedGemmaRMSNorm` (1+w): foldable in principle (scale the norm weight, compensate the
+    `input_mix_weight_down` columns), but the HC mixers are fused kernels reading `.weight` and I'd rather not touch
+    them for a first version.
+  - MLP input feeds the routed IQ4 experts and the router too, so dividing it by s would need the experts requantized
+    with s: not foldable without rebuilding the experts.
+  - PLE `kv_proj` input is the Q8_0 UVA embedding row, no norm before it: not foldable.
+  - `o_proj` / GDN `out_proj` / shared `down_proj` inputs come from attention/SwiGLU output: not foldable.
+  In-kernel division handles all of them the same way, so no folding anywhere.
+- **GEMMs:** `humming` (default when installed): the same `HummingLinearKernel` W8A8 config a CT W8A8-int
+  checkpoint gets through `CompressedTensorsWNA8Int` (uint8b128 weights, per-channel scales, int8 per-token
+  dynamic activations). With smoothing, `apply_humming_linear` passes our pre-quantized codes/scales (the same hook
+  the lab int8-activation path uses); without smoothing Humming quantizes itself. `cutlass`: `cutlass_scaled_mm`.
+  `torch`: exact int reference (slow, for debugging).
+- **Never converted:** router `mlp.gate`, `shared_expert_gate`, GDN `in_proj_ba`/`in_proj_a/b`, every
+  `*hyper_connection*` linear, `lm_head`, embeddings, routed experts, anything already quantized. Layers where the
+  shared expert is fused into the routed experts (`fused_shared_expert_layers`) have no shared linear to convert.
+- Converted layers skip `low_latency_gemm` (it only replaces exact `UnquantizedLinearMethod`). QSA still fuses the
+  indexer into `qkv_proj` (both get the same method type), so `qsa_qkv` covers the indexer rows.
+
+### Settings (all off by default)
+
+| Variable | Meaning |
+|---|---|
+| `VLLM_ALEXCT_W8A8` | groups: `qsa_qkv qsa_o gdn_in gdn_out shared_gate_up shared_down ple dense_mlp vision_attn vision_mlp vision_merger mtp_fc qsa_indexer`; aliases `attn qsa gdn shared vision all` (`1`/`on` = `all`); `-name` removes (`all,-ple`); `mtp` also converts the MTP draft's layers |
+| `VLLM_ALEXCT_W8A8_CALIB_FILE` | calibration file; without it (or for a layer it lacks) no smoothing, plain per-row/per-token W8A8 |
+| `VLLM_ALEXCT_W8A8_ALPHA` | `0.5` default; per group `0.5,ple=0.8,vision=0.6` |
+| `VLLM_ALEXCT_W8A8_LAYERS` | decoder layer ranges `0-19,30` (vision/MTP fc are not filtered by it) |
+| `VLLM_ALEXCT_W8A8_REGEX` / `_EXCLUDE` | extra include / exclude regex on the vLLM prefix |
+| `VLLM_ALEXCT_W8A8_BACKEND` | `humming` (default) / `cutlass` / `torch` |
+| `VLLM_ALEXCT_W8A8_CALIB=1` | calibration mode: converts nothing; all candidate layers (incl. MTP) record per-channel input max |
+
+Startup logs one line with the config and one line per group (first layer, shape, backend, smoothing on/off).
+
+### What was tested, and how
+
+- Static only: `ruff check` + `ruff format` on the vLLM files; the tools follow the existing `tools/alexct_quant`
+  line-length style.
+- `tools/alexct_quant/tests/test_w8a8.py` (CPU, loads the math file by path, no vLLM import) covers group selection on
+  real Qwen4 / Qwen3.8 / vision prefixes, the smoothing identity, smoothed vs plain error with loud channels, rounding
+  bounds and zero rows, TP2 column/row splits and the per-rank recorders, calibration file round trip and suffix
+  lookup. **Not run yet** (no torch here). Please run it first:
+  `.venv/bin/python tools/alexct_quant/tests/test_w8a8.py`
+- Not tested at all: the Triton kernel, the Humming setup, the CUTLASS path, the `LinearBase` hook in a real model,
+  `collective_rpc` calibration, CUDA graphs with converted layers.
+
+### What to run on the 3090s
+
+0. Smoke test (expect the startup log lines and sane text):
+```
+VLLM_ALEXCT_W8A8=gdn_out vllm serve $Q4 ...usual args...        # one small group, no calibration file
+VLLM_ALEXCT_W8A8=gdn_out VLLM_ALEXCT_W8A8_BACKEND=cutlass vllm serve $Q4 ...
+```
+1. Calibration (eager, BF16 activations, ~minutes). Text first; images only if you want the vision tower smoothed:
+```
+python tools/alexct_quant/w8a8.py calibrate --model $Q4 --tp 2 --out /data/w8a8/q4_text.safetensors \
+    --calib-file $WIKITEXT_TRAIN --num-seqs 128 --seq-len 2048 --max-model-len 4096
+    # add any LLM(...) argument your serve line needs as --llm-arg key=json, e.g. --llm-arg 'kv_cache_dtype="auto"' 
+python tools/alexct_quant/w8a8.py calibrate --model $Q4 --tp 2 --out /data/w8a8/q4_img.safetensors \
+    --images $IMG_DIR --num-images 64 --calib-file $WIKITEXT_TRAIN --num-seqs 8
+python tools/alexct_quant/w8a8.py merge /data/w8a8/q4.safetensors /data/w8a8/q4_text.safetensors /data/w8a8/q4_img.safetensors
+python tools/alexct_quant/w8a8.py info /data/w8a8/q4.safetensors --top 20
+```
+   The tool sets `VLLM_ALLOW_INSECURE_SERIALIZATION=1` for its own run, because vLLM only sends a Python function
+   to its workers through `collective_rpc` with that set. Use calibration text that is not the KLD text. `info` prints per group the max/median channel ratio; that is
+   where W8A8 hurts most, and a hint for the alpha sweep.
+2. KLD bisect (your usual 2 x 8192 WikiText KLD vs BF16, current production checkpoint, same venv), each line one
+   run with `VLLM_ALEXCT_W8A8_CALIB_FILE=/data/w8a8/q4.safetensors`:
+   - baseline (no `VLLM_ALEXCT_W8A8`), then `all`; if `all` is within ~0.001 of baseline, stop here.
+   - one group at a time: `gdn_in`, `gdn_out`, `qsa_qkv`, `qsa_o`, `shared`, `ple`; vision separately on an image KLD
+     if you have one (text KLD does not exercise it).
+   - for the worst group, halve layers: `VLLM_ALEXCT_W8A8_LAYERS=0-19` vs `20-39`, then quarters; then keep the bad
+     ones BF16 with `VLLM_ALEXCT_W8A8_EXCLUDE='\.layers\.(3|7)\.'` or a narrower `_LAYERS` list.
+   - smoothing check: worst group without the calibration file (plain W8A8) vs with it.
+   - alpha: `VLLM_ALEXCT_W8A8_ALPHA=0.4|0.5|0.65|0.8` on `all`, then per group (`0.5,ple=0.8`).
+   - `mtp` last: acceptance rate and tok/s, not KLD.
+3. Decode speed A/B (A B B A, 1 and 2 streams, MTP 2 as in production): baseline vs the best KLD set, then that set
+   with `BACKEND=cutlass`. `tools/as1/profile_decode.py run ... --label-modules` on the winner shows whether the
+   extra quant launch per linear (only when smoothing is on) eats the saving; that's one small kernel per converted
+   linear per step, so compare against the same set without the calibration file too.
+   Expected saving if decode is weight-bound: the converted BF16 bytes halve (the ask's ~2.7 GB/GPU would become
+   ~1.35 GB plus scales), and the load log's per-group shapes let you work out the exact figure.
+
+### Open / next
+
+- If the PLE group is bad on KLD: its input is already Q8_0 per 32 in the UVA table, so a later version could feed
+  those int8 codes straight into a per-group W8A8 GEMM (no requantization error at all). Not done.
+- Folding s into the HC norm for the attention input (saves the 4 B/channel read and lets Humming quantize itself)
+  only if the profile says the quant kernel matters.
+
 ## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
 
 You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
