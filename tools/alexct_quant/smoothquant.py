@@ -12,9 +12,12 @@ Model-agnostic pieces (any torch module, any naming):
                   tensor (q/k/v, gate/up, a router next to a shared expert) are grouped into one site by a fingerprint
                   of the input data, not by their names
   evaluate_sites  per site and alpha: relative output error of the fake-quantized (W s, x / s) linear vs the float one
-  choose          one alpha per family (argmin of the family's mean relative error over its linears), the scales and the
-                  receipts; `mode="site"` gives one s per input shared by all its consumers (needed to fold into a
-                  norm), `mode="linear"` one s per linear (in-quantizer division)
+  block_errors    per family and alpha: error of a block's output (a decoder layer) with only that family
+                  fake-quantized; the objective to prefer, because it sees the gates and nonlinearities after each
+                  linear
+  choose          one alpha per family (argmin of the block error when given, else the mean relative error of the
+                  family's linears), the scales and the receipts; `mode="site"` gives one s per input shared by all
+                  its consumers (needed to fold into a norm), `mode="linear"` one s per linear (in-quantizer division)
   fake_quant      context manager: the selected linears run fake W8A8 / W4A8 with the plan, for end-to-end checks
   fold_into_norm  1/s folded into an RMSNorm weight (plain w or Gemma-style 1 + w)
 Families are regexes on module names (FAMILIES below: Qwen3.5/3.6/3.8/Qwen4 HF and vLLM names); pass your own list
@@ -47,7 +50,7 @@ FAMILIES: list[tuple[str, str]] = [
     ("qsa_o", r"self_attn\.o_proj$"),
     ("shared_gate_up", r"shared_expert\.(gate_proj|up_proj|gate_up_proj)$"),
     ("shared_down", r"shared_expert\.down_proj$"),
-    ("hc_down", r"hyper_connection\w*\.input_mix_weight_down\w*$"),
+    ("hc_down", r"hyper_connection\w*\.(input_mix_weight_down\w*|block_inject_weight)$"),
     ("hc_up", r"hyper_connection\w*\.input_mix_weight_up$"),
     ("ple", r"\.ple\.\w+$"),
     ("dense_gate_up", r"\.mlp\.(gate_proj|up_proj|gate_up_proj)$"),
@@ -88,11 +91,12 @@ W8A8 = WeightFormat()
 
 
 def fake_quant_weight(w: torch.Tensor, fmt: WeightFormat = W8A8) -> torch.Tensor:
-    """Round-to-nearest symmetric integer weights, dequantized (fp32), per row or per group of `group_size`."""
+    """Round-to-nearest symmetric integer weights, dequantized (fp32), per row or per group of `group_size`
+    (a row shorter than one group is one group)."""
     qmax = 2 ** (fmt.bits - 1) - 1
     w = w.float()
     n, k = w.shape
-    g = k if fmt.group_size < 0 else fmt.group_size
+    g = k if fmt.group_size < 0 or k <= fmt.group_size else fmt.group_size     # K below a group: one per row
     if k % g:
         raise ValueError(f"K={k} not a multiple of group size {g}")
     wg = w.reshape(n, k // g, g)
@@ -352,12 +356,51 @@ def evaluate_sites(sites: list[Site], alphas=None, fmt: WeightFormat = W8A8, mod
     return sites
 
 
+def site_scales(site: Site, alpha: float | None, mode: str = "site", names=None) -> dict[str, torch.Tensor]:
+    """{linear: s} for the site's consumers (or `names` among them) at one alpha; empty for alpha None."""
+    if alpha is None:
+        return {}
+    joint = torch.stack(list(site.colmax.values())).amax(0)
+    return {n: smoothing_factors(site.amax, joint if mode == "site" else site.colmax[n], alpha)
+            for n in site.consumers if names is None or n in names}
+
+
+@torch.no_grad()
+def block_errors(root: torch.nn.Module, run, sites: list[Site], alphas=None, fmt: WeightFormat = W8A8,
+                 mode: str = "site", prefix: str = "", into: dict | None = None) -> dict:
+    """Block-output objective: for each family and alpha, fake-quantize that family's linears in `root` (smoothed
+    with the alpha; every other linear stays float) and measure ||run() - run()_float||^2. run() runs the block on
+    a fixed evaluation batch. Unlike the per-linear error it sees what follows each linear (gates, sigmoids, the
+    rest of the block). Returns (or adds to `into`) {family: {alpha key: [err, ref]}}; call after evaluate_sites."""
+    alphas = default_alphas() if alphas is None else alphas
+    into = {} if into is None else into
+    ref = run().double()
+    rn = float(ref.pow(2).sum())
+    by_fam: dict[str, list[str]] = defaultdict(list)
+    for site in sites:
+        for n in site.consumers:
+            by_fam[site.families[n]].append(n)
+    for fam, names in by_fam.items():
+        tab = into.setdefault(fam, {})
+        for a in alphas:
+            plan = {}
+            for site in sites:
+                plan.update(site_scales(site, a, mode, set(names)))
+            with fake_quant(root, set(names), plan, fmt, prefix):
+                e = float((run().double() - ref).pow(2).sum())
+            acc = tab.setdefault(alpha_key(a), [0.0, 0.0])
+            acc[0] += e
+            acc[1] += rn
+    return into
+
+
 def choose(sites: list[Site], mode: str = "site", fixed: dict[str, float | None] | None = None,
-           fmt: WeightFormat = W8A8) -> tuple[dict[str, torch.Tensor], dict]:
-    """Per family: alpha = argmin over the evaluated alphas of the mean relative squared error of its linears
-    (`fixed` overrides a family's alpha). Returns ({linear: s}, receipts). Linears whose family keeps alpha None get
-    no entry (no smoothing)."""
-    fixed = fixed or {}
+           fmt: WeightFormat = W8A8, block: dict | None = None) -> tuple[dict[str, torch.Tensor], dict]:
+    """Per family: alpha = argmin over the evaluated alphas of the family's error: the block-output error from
+    block_errors when given for that family (summed over blocks), else the mean relative squared error of its
+    linears. `fixed` overrides a family's alpha. Returns ({linear: s}, receipts). Linears whose family keeps alpha
+    None get no entry (no smoothing)."""
+    fixed, block = fixed or {}, block or {}
     fam_err: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for site in sites:
         for n, table in site.errors.items():
@@ -365,7 +408,9 @@ def choose(sites: list[Site], mode: str = "site", fixed: dict[str, float | None]
                 fam_err[site.families[n]][k].append(e / r if r > 0 else 0.0)
     chosen, fam_receipts = {}, {}
     for fam, table in sorted(fam_err.items()):
-        mean = {k: sum(v) / len(v) for k, v in table.items()}
+        lin = {k: sum(v) / len(v) for k, v in table.items()}
+        blk = {k: e / r if r > 0 else 0.0 for k, (e, r) in block[fam].items()} if fam in block else None
+        mean = lin if blk is None else blk
         if fam in fixed:
             best = alpha_key(fixed[fam])
             if best not in mean:
@@ -373,11 +418,12 @@ def choose(sites: list[Site], mode: str = "site", fixed: dict[str, float | None]
         else:
             best = min(mean, key=lambda k: (mean[k], k != "none"))
         chosen[fam] = None if best == "none" else float(best)
-        fam_receipts[fam] = {"alpha": chosen[fam], "rel_err": mean[best], "rel_err_plain": mean.get("none"),
+        fam_receipts[fam] = {"alpha": chosen[fam], "objective": "linear" if blk is None else "block",
+                             "rel_err": mean[best], "rel_err_plain": mean.get("none"),
                              "gain_vs_plain": (mean["none"] / mean[best]) if mean.get("none") and mean[best] > 0
                              else None,
                              "linears": len(next(iter(table.values()))), "rel_err_by_alpha": mean,
-                             "source": "fixed" if fam in fixed else "search"}
+                             "linear_rel_err_by_alpha": lin, "source": "fixed" if fam in fixed else "search"}
     plan, site_receipts = {}, []
     for site in sites:
         joint = torch.stack(list(site.colmax.values())).amax(0)
@@ -476,9 +522,11 @@ def fake_quant(root: torch.nn.Module, names, plan: dict[str, torch.Tensor] | Non
 
 
 def collect_and_choose(root, run, alphas=None, fmt=W8A8, mode="site", select=None, cap=4096, prefix="",
-                       fixed=None, families=FAMILIES):
-    """One-call helper for a model that fits: run(root) feeds the calibration batches."""
+                       fixed=None, families=FAMILIES, evaluate=None):
+    """One-call helper for a model that fits: run(root) feeds the calibration batches; evaluate(root), if given,
+    returns the output on a fixed batch for the block-output objective."""
     with Collector(root, prefix=prefix, families=families, select=select, cap=cap) as c:
         run(root)
     sites = evaluate_sites(c.sites(), alphas, fmt, mode)
-    return choose(sites, mode, fixed, fmt)
+    block = None if evaluate is None else block_errors(root, lambda: evaluate(root), sites, alphas, fmt, mode, prefix)
+    return choose(sites, mode, fixed, fmt, block)
