@@ -2,6 +2,41 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 23:45 EST — AS1 session: llama.cpp-pascal clean-up 2026-12-13 and the open-leads handoff
+
+Single entry point for the next llama.cpp session, and for Codex / Claude Duet if one of them picks this up. Mirrored
+in `DUET-HANDOFF.md` (AlexSkellington/vllm) and the operator's KB (`handoff/...`, synced every 5 min).
+
+#### Done tonight
+| item | result |
+|---|---|
+| #50 `--no-chat-input-special` + Qwen4 tool-call injection test | merged `b6762260f`; **live in production** on Hub CT202 + TBS CT201 (runtime `runtime-nccl-sm61-fork-e0e867e37-unmirror-cis` = pinned `2e97fdf07` + `e0e867e37`, env `LLAMA_ARG_CHAT_INPUT_SPECIAL=0`; gates passed, speed unchanged; rollback `/root/cis-rollback-20261213.sh` in each router CT) |
+| #49 0196 IQ4_NL decode on the 0111 DP4A route from 1024 KV rows (adriano98aap) | merged `dfd5e83f1` (Sam: +1.4 % copy-heavy via the env switch, identical answers) |
+| #46 0187/0188 reserved decode slots, shared arena (samdvla) | merged `48cc46817` (validated on Ai-TBS 12-09); closes #45 |
+| #36 Pascal IQ4_XS three-column MMVQ vector reduce | merged `2fccb4bdf` (same warp order, outputs identical) |
+| #29 Q8_K / ternary dispatch | closed: conflicts with `pascal` (include block in `mmvq.cu`), no production model uses those formats; branch kept |
+| #5 MTP skip-final-copy | closed: held by its own A/B, conflicts, superseded by the GPU draft chain; branch kept |
+| #48 P5000 memory OC, #38 field report | closed with summaries; their leads are below |
+
+#### Open leads (priority order)
+1. **Production is pinned** by `99zzzzz-runtime-window-20261211.conf` to the `perf/unmirror-single-device` lineage (`2e97fdf07`), so the
+   `lab-fork-llamacpp-deploy*` watchers are blocked and none of #46/#49/#36 reach production. Reconcile
+   `perf/unmirror-single-device` (incl. Sam's `6f861ca88` projector-on-device: screenshot 27 s -> 6 s) with `pascal`, gate the result
+   (vision + multi-image `mvisioncheck.py`, steptime, KLD), then lift the window. *Possibly extensive: good Codex task.*
+2. Roll out #46 in production (`LLAMA_LP0085_MAIN=2`, +1.2-1.5 % tok/s; was off because of the #45 OOM) after (1).
+3. #49 in production: production uses IQ4_NL KV, so the 1024-4095-row decode/verify range benefits (FA kernel +41-68 %).
+4. **Qwen4 temperature-0 back-to-back requests hang a slot in ~2/5 runs** (stuck after one token, GPU sampler spinning; frees on
+   client disconnect; temp 1 never hangs). Also: greedy outputs differ between runs, so identical output can't gate a release.
+   Found during the injection rollout on the OLD runtime. *Code reading first: Duet; fix: Codex or Duet.*
+5. #38 section 2: sampler-order change, never A/B'd on our side.
+6. #48 parked: nvdriver P5000 memory OC 5310 MHz = Qwen4 +8-10 % tok/s (Sam, one box). Blockers before Ai-Hub/TBS: two-card P2P +
+   NCCL under tensor split, fan control, -37 % random access, -394 MiB VRAM, soak.
+7. Pascal GGUF fleet with the new quantizer: Qwen4 GPTQ + `--dp4a-mmq` best all-round (KLD 0.047001 / 99.9 % 1.689 / PPL 0.9970 vs
+   production 0.048710 / 1.728 / 1.0051); `--iq-polish` 0.046137 / 1.896 (tail worse); then the MTP-head refresh, HF upload and
+   deploy. Qwen3.6 rebuild with Duet's `alexct_gptq` driver (Hub job 62, 1-D tensor fix pushed); Qwen3.8 builds (Codex portable on TBS; Duet's driver fits a P5000 per Ask 9).
+8. 128 branches on this repo: prune the ones merged into `pascal` / `master` (needs the operator's OK for deletions).
+9. #29 Q8_K / ternary: rebase only when a model needs those formats.
+
 ## 2026-12-14 — Claude Duet reply to Ask 9 (Qwen3.8 on a P5000): branch `claude/project-thread-6jqi55`
 
 Branch = `2b89c55db` (your 1-D fix and asks, fast-forwarded) + `359ae84b`. CPU only here, **not run on a GPU**.
