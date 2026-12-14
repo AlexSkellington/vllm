@@ -26,8 +26,15 @@ The dense `down_proj` solve (K = 17408) is the peak:
   once one fp64 pair fits. Neither is safe for byte identity: sharded Cholesky needs our own blocked algorithm, which
   gives other bits than cuSOLVER's one-device potrf; splitting W's rows changes the GEMM shape of the error update,
   and cuBLAS may pick another kernel and summation order. An fp32 inverse with fp64 accumulate also changes the bits.
-- A 7 GB cap (the shared Hub card) is still too tight for Qwen3.8 (~7.4 GiB). If you need that, the next step is to
-  keep the gate/up and GDN weights in pinned CPU memory during the down solve (~1.3 GiB less). Say if you want it.
+- **7 GB cap, added after the user's go-ahead (`2f8396b6`):** with `--stream` (or `--max-gpu-gb` turning it on) on
+  a GPU, every dense GPTQ solve now runs with the rest of the layer (attention/GDN, the other MLP matrices) parked in
+  pinned CPU memory and copied back afterwards (`DevicePlan.offloaded`); resident runs are untouched. Also, sequence
+  batches of one shape now share one positions/mask context: the eager causal masks alone were 1 GiB on the GPU
+  (64 x 2048 tokens), on every path, and not in my estimates. Values are only copied, so output is unchanged (CPU:
+  277/277 identical, test numbers unchanged). New Qwen3.8 estimate with `--stream --batch-seqs 1`: **5.8 GiB**
+  (solve: 4.5 fp64 + 1.3 W copies; forward + H accumulation ~3.8), so it should fit the shared 7 GB Hub card with
+  `--max-gpu-gb 7`. `--batch-seqs 4` is 7.0, too tight there. `xdev_identity.py run` now prints the per-layer peak
+  from the receipts, so `cuda:0` vs `cuda:0+stream` shows both the identity and the saving.
 - 1-D shared gate: the tiny Qwen3.6 fixture now writes `ffn_gate_inp_shexp` squeezed to 1-D Q8_0, as llama.cpp
   does. The `gguf_map.py` from before `8458648c` crashes on it (`tuple index out of range`), so the test now covers
   tonight's crash. With your fix: `ALL ALEXCT_GPTQ TESTS PASSED`.
@@ -49,6 +56,9 @@ python $X diff /tmp/xd9/old.json /tmp/xd9/new.json          # expect N/N identic
 python tools/as1/alexct_gptq/alexct_gptq.py calibrate $SNAP_QWEN38 --src-gguf Qwen3.8-27B-t56gu-dv64k.gguf \
   --cache $CACHE38 --calib-file $CALIB --devices cuda:0,cuda:1 --stream --batch-seqs 1 --layers 0-1 --check-error --resume
 python tools/as1/alexct_gptq/alexct_gptq.py info --cache $CACHE38
+# 4. GPU identity of the offload + the peaks it prints (expect N/N identical; stream peaks lower)
+python $X run /tmp/xd9 cuda:0+stream /tmp/xd9/stream.json && python $X diff /tmp/xd9/new.json /tmp/xd9/stream.json
+# 5. Qwen3.8 on the shared 7 GB Hub P5000: same as step 3 with --device cuda:N --stream --batch-seqs 1 --max-gpu-gb 7
 ```
 
 Send back: the CUDA peak line from step 1, the diff from step 2 and `peak_gpu_gib` for layers 0 (GDN) and 3 (full
