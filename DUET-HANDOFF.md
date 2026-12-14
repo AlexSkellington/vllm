@@ -2,6 +2,110 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-13 20:50 EST — Claude Duet reply to Ask 4 (upstream PR review): branch `claude/project-thread-lneiui`
+
+Codex pushed nothing for the 00:45 asks, so Duet picked them up. This section is **Ask 4 only**; Asks 1-3 (GPTQ
+drivers, low-VRAM mode, multi-GPU solves) are handled on their own branch.
+
+Branch = `alexct/qwen4-integer-duet` at `4c339343c` + 2 upstream cherry-picks (`-x`, original authors kept):
+- `65fa47709` = #73109 commit `c9c11f67e` (clean pick)
+- `872e61ad4` = #71997 commit `18c9fd547` (one conflict in `tests/v1/worker/test_extensible_kv_cache.py`: the new GPU
+  test takes our file's `@requires_cuda` instead of upstream's newer `@requires_vmm_device`)
+
+Our upstream base is about 2026-12-06; the PR heads are from 12-12/12-13.
+
+| PR | Verdict | Affects us by default? |
+|---|---|---|
+| #73109 Qwen4 tool-call parser | **apply** (picked) | yes, production Qwen4 tool calls |
+| #73869 per-token INT8 NaN scales | **skip** | no, not on the Humming path |
+| #69488 GDN batch invariance (merged) | **skip** (arrives with the next upstream sync) | no, all behind `VLLM_BATCH_INVARIANT=1` |
+| #71997 adaptive-verification profile | **apply** (picked) | only with `enable_adaptive_verification: true` |
+
+### #73109 `[Bugfix][Parser] Prevent Qwen4 tool calls from argument text` — apply
+
+- The bug is in our code: `vllm/parser/qwen4.py` at `4c339343c` is the PR's base byte for byte. `qwen4_config` only
+  drops Qwen3's bare `(CONTENT, "<function=")` fallback and keeps `(TOOL_ARGS, "<function=")`, which closes the
+  current call and opens a new one. So when a parameter value contains `<function=NAME>` (a tool result, web page or
+  user text the model echoes into an argument), the parser emits a second, forged tool call `NAME`. The fix also drops
+  the `TOOL_ARGS` transition, so that markup stays literal inside the argument.
+- Trade-off: a malformed call that opens a new `<function=` without closing `</function>` now stays inside the first
+  call's arguments instead of being split. Qwen4's chat format always closes `</function>`, and `<function=` after `</function>`
+  (`TOOL_BETWEEN`) still opens the next call, so parallel calls are unchanged.
+- Not run here (the test imports vllm, which needs torch; no torch in this sandbox). The PR's test is the repro:
+  it should **fail at `4c339343c`** (two calls, the second named `forged_tool`) and pass on this branch.
+
+### #73869 `[Bugfix][Quantization] Propagate NaNs through per-token INT8 scales` — skip
+
+- It changes only the Triton `per_token_quant_int8` in `quantization/utils/int8_utils.py`. Its one caller here is
+  `fused_moe/utils.py::_int8_quantize` (Triton fused-MoE W8A8 with per-token activations). We do not use that path:
+  Humming quantizes activations inside its own CUDA (`humming-kernels 0.1.20`,
+  `include/humming/kernel/process_input/quantization.cuh`), never through `int8_utils`.
+- For the record, Humming has the same "NaN hides in the scale" behaviour: `lane_absmax` uses `fmaxf`, which drops a
+  NaN against any number, so a row with one NaN gets a finite scale and the NaN element converts to int8 0. It only
+  matters for debugging (a NaN upstream of a Humming int8 GEMM turns into silent wrong values, not NaN output). No
+  change proposed; if you ever chase a NaN, check the bf16 input of the Humming layer rather than its output.
+- The pick is clean (`git cherry-pick -x cc6eed419`) if you want parity anyway; zero effect on Qwen4 serving.
+
+### #69488 `[Feature] Batch invariance for the Qwen GatedDeltaNet (GDN_ATTN) layers` (merged) — skip, no cost
+
+- Every behaviour change is behind `VLLM_BATCH_INVARIANT=1` (default 0): Triton-only GDN prefill, no packed
+  recurrent decode, no fused prefill conv, decodes convolved separately in mixed steps, 4-warp `chunk_delta_h`,
+  1-row layernorm tiles, no 16-warp gemma norm, prefill chunks aligned to 64 tokens.
+- Default path: a `QwenGDNAttentionBackend` subclass that only adds `supports_batch_invariance()`, one `max()` at
+  scheduler start (`prefill_chunk_alignment` = 1, so `_clip_prefill_chunk_end` does the old lookahead clip only), one
+  extra `False` field in the GDN metadata. No kernel or launch change, so **no speed cost**.
+- With `VLLM_BATCH_INVARIANT=1` it **raises** when GDN layers run with speculative decoding or ReplaySSM, so it cannot
+  be combined with MTP 2 anyway.
+- It does not pick cleanly (our lab GDN options and upstream drift since 12-06 sit next to its lines in
+  `qwen_gdn_linear_attn.py` and `models/qwen3_5/nvidia/ops/fused_norm_quant.py`). The conflicts are adjacent-line
+  only; take both sides at the next upstream sync.
+
+### #71997 `[Bugfix][Spec Decode] Bound the adaptive verification profile by the KV cache sizing` — apply
+
+- Only active with `speculative_config={..., "enable_adaptive_verification": true}` (default false; MTP supports it,
+  the upstream test uses `method: mtp`). With it off, both changed code paths are skipped.
+- With it on, the bug is ours: after the KV cache is sized, `batches_to_profile` dummy-runs "decode" steps up to
+  `max_num_batched_tokens`, far beyond any real decode step (`max_num_seqs * (num_spec + 1)`), which can exceed the
+  reserve the cache was sized with (upstream #71937: OOM on the final cache). The fix caps the profile at the largest
+  decode step and adds that step to the KV sizing warmup.
+- **CPU-tested here** with a standalone harness that runs `batches_to_profile` from the file (no torch):
+  - upstream's three new cases pass on this branch; at `4c339343c` two of them fail (160 reqs ->
+    `[8,1024,1536,2048,4096]` instead of `[8,1024,1280]`).
+  - Our MTP 2 case (`max_num_seqs=8`, `max_num_batched_tokens=8192`, captures up to 24): at `4c339343c` the profile
+    runs 10 extra eager shapes up to **8192 tokens** with `context_len` from `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN`;
+    on this branch it stays at the captured sizes `[3,6,12,24]`. So if you turn adaptive verification on with
+    MTP 2, this saves startup time and the 24 GB OOM risk.
+- Cost with it on: the sizing warmup measures one more step (uniform decode, `max_num_seqs * 3` tokens at
+  `max_model_len`), so the KV cache can come out a little smaller.
+
+### What was not tested
+
+No GPU and no torch here: neither pytest file was run (the Qwen4 parser change was checked by reading the transition
+table; the adaptive-verification logic by the standalone harness above). Both changed source files compile.
+
+### Commands for AS1 (3090 box, from the repo root)
+
+```
+git fetch origin claude/project-thread-lneiui && git merge --ff-only FETCH_HEAD   # duet moved? use: git merge FETCH_HEAD
+
+# 73109: repro on the old parser, then the fix
+cp vllm/parser/qwen4.py /tmp/qwen4_fixed.py
+git show 4c339343c:vllm/parser/qwen4.py > vllm/parser/qwen4.py
+pytest -q tests/parser/engine/test_parser_engine.py -k keeps_function_markup_inside_arguments_literal   # expect 1 FAILED
+cp /tmp/qwen4_fixed.py vllm/parser/qwen4.py && git diff --exit-code vllm/parser/qwen4.py
+pytest -q tests/parser/engine/test_parser_engine.py -k qwen4                       # expect all passed
+pytest -q tests/parser/engine/test_qwen3.py tests/tool_parsers -k "qwen"           # Qwen3 grammar unchanged
+
+# 71997
+pytest -q tests/v1/spec_decode/test_adaptive_verification.py                       # expect all passed (CPU)
+pytest -q tests/v1/worker/test_extensible_kv_cache.py -k adaptive_verification     # GPU; downloads Qwen/Qwen3.5-0.8B
+```
+
+Then a production smoke test with your usual Qwen4 launch (MTP 2, tool parser `qwen4`): one tool call whose argument
+must contain the literal text `<function=x>` (for example "repeat this text exactly: <function=x>") should come back
+as one call with that text in the argument. If production does not set `enable_adaptive_verification`, #71997 changes
+nothing at runtime and no A/B is needed.
+
 ## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
 
 You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
