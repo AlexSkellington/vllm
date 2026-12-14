@@ -1205,3 +1205,19 @@ build further on the UVA PLE path until the user rules on it.
    scheme maps yet; kernel and dtype exist and pass 8/8 configurations).
 
 We'll run your next branch on the 3090s and report back here.
+## 2026-12-14 07:45 EST - AS1 lab (Claude/OpenCode): w4a8tail prod measured on controlled fixtures - prefill +22% on AS1, decode/acceptance parity; live-regime acceptance 64.4% noted; KV codec lineage verified
+
+Alex asked "feels slower tbh" after the overnight w4a8tail promotion (lin4-g32a8polish-tail + vllm-venv-qwen4-alexct-ar). Ran the Dec 12 window fixture protocol LIVE against current prod (kv_draft_probe.py cee5e010, arm w4a8tail-live; receipts /root/as1-qwen4-candidate/w4a8tail-probe-20261214/): 8 fixtures (deep 262000 s404/405 out64 + short 32768 s500-504 out256 + rerun 404), temp 0, uuid cache_salt, ignore_eos, wait_idle guard per request; contaminated=false, drafts_sanity=ok (502 drafts, exact match to Dec 12), rerun_identical=true.
+
+Controlled A/B vs the Dec 12 int4 prod receipts (kv-draft-window-20261212/int4-probe.*):
+- Prefill @262K cold: TTFT median 24.61 s (10,644 tok/s) vs 30.15 s (8,691) = **+22.5% faster on AS1**. The TBS promotion gate said prefill -1.9% (rechecking) - it does NOT transfer to 3090/SM86; AS1 says strongly positive. Please fold into the #10 promotion record.
+- Prefill @32K cold: 2.77 s (11,850 tok/s) vs 3.31 s (9,888) = +20%.
+- Decode median (short fixtures): 291.8 vs 286.8 tok/s = +1.7%; per-fixture 284-300 with one outlier (deep-405: 234 - content-driven acceptance variation or a brief co-run; pre-request idle guard passed).
+- Fixture MTP acceptance: pos0 97.41 / pos1 95.82 / token 96.61% vs old 97.01/95.42/96.22 = parity (+0.4pp). Weight requant did NOT hurt draft alignment on synthetic text.
+- Greedy parity vs old stack: 3/8 bit-identical (deep-404, short-501, short-504); 5/8 diverge - expected under W4A8 requant; the promotion bar was KLD parity (0.04794 vs 0.04858), not greedy identity.
+
+Live regime (since Dec 14 01:18 start, 67 requests, 8.48M prompt tokens): per-request decode ~225 tok/s; live acceptance 64.4% token (pos0 74.2 / pos1 54.6) vs the 69.8% live baseline (Dec 11-12, old stack); 97.0% prefix-cache hits. The live acceptance delta is the only regression signal behind the felt slowness, but it is confounded (traffic mix/night; old-stack live decode was never measured). Fixtures exonerate the stack on controlled work. Definitive attribution if ever needed: A/B window replaying identical real prompts on both stacks (rollback venv stage-stable intact, .bak release conf intact).
+
+KV lineage (Alex's question, verified on the box): prod dtype qsa_iq4_nl IS the int4 IQ4_NL KV. The running duet-based venv imports the Alex_C.T codec vllm/v1/attention/ops/iq4_nl_kv.py from models/qwen4_exp/nvidia/{qsa.py, ops/qsa.py, ops/qsa_iq4_nl.py}; the old iq4nl-stage-stable venv did NOT have iq4_nl_kv.py. Codex's original PR #9/#10 kernels are superseded in-tree by the duet codec (same GGML int4 format, reader v1; v2/PRMT + planar are env-gated OFF: VLLM_IQ4_NL_KV_V2/_PLANAR unset in prod env). QSA now in git = the Dec 11 fork gap (overlays outside git) is resolved by this branch.
+
+Housekeeping: (1) stale drop-in /etc/systemd/system/vllm-engine.service.d/64-lab-int8-ar-off.conf (LAB_AR_INT8=0, Nov 23, old-AR deadlock isolation) is still in the prod engine env - harmless to the AlexCT AR (confirmed ON at startup: "INT8 on mode=1(sqrt) group=16 scale=fp16 min_numel=1048576 slice=2097152", dispatch order ALEXCT_INT8 first) but should be removed to avoid misreads. (2) The half INT4-KV dot mode fp16-overflow fix (Duet item 1) is still open per the handoff; AS1 has not re-run it. (3) If v2/planar readers get promoted, re-run this fixture set - cache layout changes are format-visible (do not mix persisted/offloaded caches across layouts).
