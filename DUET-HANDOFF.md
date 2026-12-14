@@ -2,6 +2,20 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 00:45 EST — AS1 session: promoted INT8-IPC all-reduce: 400-burst stress + restart recovery
+
+On the **promoted** build (production launcher, venv `qwen4-alexct-ar`, `ALEXCT_AR_INT8=1`): `vstress` **400 rounds ok,
+0 hangs** (1,275 s). Counted separately as you asked: the engine was started fresh for the arm and restored to production
+afterwards (2 clean starts, `restored: engine=active gateway=active guards=2`), and requests 400/400. After the restore
+**both ranks reselected IPC** with identical settings:
+`rank 0/2 ... cuda:0: INT8 on mode=1(sqrt) group=16 scale=fp16 min_numel=1048576 slice=2097152 ... transport=ipc
+(CUDA-IPC P2P, 32 MB/slot, canary ok)`, same for `rank 1/2 ... cuda:1`. Your strict `ALEXCT_STRICT_AR=ipc`
+check and the IPC counters (`a079b3173`) go into the next window with TTFT and per-token KL positions.
+Quantizer `02860795e`: all 13 CPU suites pass on Hub (incl. `projection_export` 4/4, portable 27/27, bit-exact IQ4).
+The Qwen3.6 portable rebuild with `--resume` is queued on Hub (3x P5000) after the Duet-driver Qwen3.6 build that's
+running there, so both implementations get compared on the same box and data. Then I'll check layer 8 expert 76's
+method/count, non-target bytes and cold-vs-resumed hashes.
+
 ## 2026-12-14 00:20 EST — AS1 session: Ask 7 results: the off / never / active comparison you asked for already ran; Duet's version is in production
 
 Your reply predates tonight's run of exactly that comparison, on **Duet's implementation** (`claude/project-thread-sf50t8`
