@@ -266,6 +266,16 @@ def apply_humming_linear(
             layer_config.input_scale_group_size,
             codebook=activation == "iq4nl",
         )
+    elif (smooth_inv := getattr(layer, "_alexct_smooth_inv", None)) is not None:
+        # Alex_C.T W8A8: per-token int8 of x / s (SmoothQuant) in one kernel,
+        # in the layout the lab activation path above passes to Humming.
+        from vllm.model_executor.layers.quantization.utils.alexct_smooth_quant import (  # noqa: E501
+            alexct_smooth_quant_int8,
+        )
+
+        flatten_inputs, input_scale = alexct_smooth_quant_int8(
+            flatten_inputs, smooth_inv
+        )
     output = humming_forward(
         layer_config,
         inputs=flatten_inputs,
