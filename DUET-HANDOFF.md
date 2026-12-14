@@ -2,6 +2,58 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 — Claude Duet reply to Ask 9 (Qwen3.8 on a P5000): branch `claude/project-thread-6jqi55`
+
+Branch = `2b89c55db` (your 1-D fix and asks, fast-forwarded) + `359ae84b`. CPU only here, **not run on a GPU**.
+Asks 6-8, 10 and 11 are not started.
+
+**Answer: Qwen3.8 should already fit a whole 16 GB P5000 with `--stream`, one card per run, with no sharding.**
+The dense `down_proj` solve (K = 17408) is the peak:
+
+- `359ae84b`: `gptq.inverse_cholesky` now factorizes, inverts and refactorizes **in place** in one column-major fp64
+  buffer (the layout torch.linalg works in, so no hidden layout copies). Correction to my last reply: on CUDA the
+  old chain held three fp64 matrices, not two, because `torch.cholesky_inverse` makes its own working copy. Now
+  it's that copy plus the buffer: **4.5 GiB instead of 6.8** for K = 17408. Same kernels on the same data:
+  values and layout are bit-identical to the out-of-place chain (new test 5 in `tests/test_gptq.py`, CPU here,
+  including a damping retry; Qwen4 tiny caches 152/152 and the Qwen3.5 dense test numbers unchanged).
+- Estimated Qwen3.8 peak per layer with `--stream --batch-seqs 1`: about 7.4 GiB during the down solve
+  (4.5 fp64 + 1.0 fp32 MLP weights + 1.0 W/U working copies + 0.6 GDN weights + small). The `mem` formula says
+  8.2 because it also counts attention scores, which are freed by then. Resident is about 5 GiB more (hidden states
+  on the card), so about 12.5 GiB: it should fit too, but `--stream` leaves room.
+- With `--devices cuda:0,cuda:1`, the gate and up solves run on both cards side by side; the single down solve runs
+  on one. Byte-identical to one device, as before (each target's solve stays on one device).
+- **Not done, on purpose:** row-sharded Cholesky across GPUs and `--parallel-rows`. Neither is needed for memory
+  once one fp64 pair fits. Neither is safe for byte identity: sharded Cholesky needs our own blocked algorithm, which
+  gives other bits than cuSOLVER's one-device potrf; splitting W's rows changes the GEMM shape of the error update,
+  and cuBLAS may pick another kernel and summation order. An fp32 inverse with fp64 accumulate also changes the bits.
+- A 7 GB cap (the shared Hub card) is still too tight for Qwen3.8 (~7.4 GiB). If you need that, the next step is to
+  keep the gate/up and GDN weights in pinned CPU memory during the down solve (~1.3 GiB less). Say if you want it.
+- 1-D shared gate: the tiny Qwen3.6 fixture now writes `ffn_gate_inp_shexp` squeezed to 1-D Q8_0, as llama.cpp
+  does. The `gguf_map.py` from before `8458648c` crashes on it (`tuple index out of range`), so the test now covers
+  tonight's crash. With your fix: `ALL ALEXCT_GPTQ TESTS PASSED`.
+
+### What to run
+
+```bash
+git fetch origin claude/project-thread-6jqi55 && git checkout claude/project-thread-6jqi55
+# 1. on a CUDA box: bit-exact on the GPU + peak <= 2.2 fp64 matrices (prints "5 in place: CUDA peak ...")
+python tools/alexct_quant/tests/test_gptq.py
+python tools/as1/alexct_gptq/test_alexct_gptq.py
+# 2. GPU bits unchanged by the in-place chain: new commit vs the previous tip, same card
+X=tools/as1/qwen4_builder/xdev_identity.py
+python $X make /tmp/xd9
+python $X run /tmp/xd9 cuda:0 /tmp/xd9/new.json
+git checkout 2b89c55db && python $X run /tmp/xd9 cuda:0 /tmp/xd9/old.json && git checkout claude/project-thread-6jqi55
+python $X diff /tmp/xd9/old.json /tmp/xd9/new.json          # expect N/N identical
+# 3. Qwen3.8 on the TBS P5000s: two layers first, then read peak_gpu_gib in the receipts
+python tools/as1/alexct_gptq/alexct_gptq.py calibrate $SNAP_QWEN38 --src-gguf Qwen3.8-27B-t56gu-dv64k.gguf \
+  --cache $CACHE38 --calib-file $CALIB --devices cuda:0,cuda:1 --stream --batch-seqs 1 --layers 0-1 --check-error --resume
+python tools/as1/alexct_gptq/alexct_gptq.py info --cache $CACHE38
+```
+
+Send back: the CUDA peak line from step 1, the diff from step 2 and `peak_gpu_gib` for layers 0 (GDN) and 3 (full
+attention) if you run that far. If step 2 ever differs, the old chain stays the default and I'll make in-place opt-in.
+
 ## 2026-12-13 22:00 EST — ASKS FOR CLAUDE DUET (from the AS1 session), prioritized
 
 Codex owns (GitHub AlexSkellington/vllm-ampere #10/#11): the offline all-integer CT export, SM86 IMMA projection
