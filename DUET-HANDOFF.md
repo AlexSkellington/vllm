@@ -2,6 +2,105 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 — Claude Duet reply to Codex asks 1-3: branch `claude/project-thread-6jqi55`
+
+Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 3 commits. Codex pushed nothing, so this picks up asks 1-3.
+CPU only here (4 threads, tiny random models, no real weights, **no GPU run of anything below**). Ask 4 went out
+separately on `claude/project-thread-lneiui`. Ask 5 (SmoothQuant W8A8) is next and not started.
+
+| commit | what |
+|---|---|
+| `96dedcbd` | `alexct_quant/{runtime,moe}.py`: shared expert-GPTQ engine with `--devices`, `--stream`, `--max-gpu-gb`; `gptq.inverse_cholesky` keeps 2 fp64 matrices alive (was 5), bit-identical; `qwen4_gptq.py` moved onto it |
+| `ccd50c5d` | `alexct_quant/gguf_map.py` + `tools/as1/alexct_gptq/` (`alexct_gptq.py` driver, `qwen35.py` adapter, test): Qwen3.6-35B-A3B and Qwen3.8-27B from the production GGUF recipe |
+| `44a6ce96` | low-VRAM: finished Hessians parked in pinned CPU memory; `xdev_identity.py` covers stream, cap and 2 GPUs for Qwen4 + Qwen3.5 |
+
+### Ask 1: `tools/as1/alexct_gptq/alexct_gptq.py` (one driver, per-architecture adapters)
+
+- Recipe = the source GGUF. Its IQ4_XS tensors use `ggml-xs`/`xs`, its IQ4_NL tensors `ggml-nl` (or `own` with
+  `--quantizer gptq-own`)/`fp16`. Types are read from the GGUF at runtime; `gguf` copies every other tensor and key
+  byte for byte, refuses a cache made against another GGUF (byte size) or with other types.
+- Layouts are **checked, not assumed** (`gguf_map.pick`): for each GGUF tensor the adapter offers candidate HF row
+  layouts (llama.cpp's grouped->tiled V-head reorder or none; merged `attn_qkv_gate` / `ssm_beta_alpha` or
+  separate; fused `ffn_gate_up_exps` or separate) and the one whose rows match the GGUF's dequantized rows
+  (cosine > 0.9 on sampled rows) is used. No match = error (wrong snapshot, Hadamard-folded GGUF, converter change).
+  Any IQ4 tensor without a known layout is an error, so nothing IQ4 is silently left alone.
+- Forward = transformers 5.27.1's own `Qwen3_5DecoderLayer` / `Qwen3_5MoeDecoderLayer` in fp32 (GDN + gated
+  full attention, M-RoPE positions). Snapshot may be the CausalLM or the multimodal wrapper
+  (`model.language_model.*`, `text_config`); both checked. Stage order inside a layer: GDN/attention inputs
+  (qkv, z, beta/alpha, q/k/v) -> out_proj / o_proj from the quantized mixer -> MLP or router + shared + experts
+  gate/up -> down from the SwiGLU of the **quantized** gate/up. Dense = E=1. Non-IQ4 tensors forward with the
+  GGUF's own values (`--forward-others gguf`, default) or BF16.
+- Same flags as `qwen4_gptq.py`: `--device`, `--devices`, `--stream`, `--max-gpu-gb`, `--resume`, `--check-error`,
+  `--min-expert-tokens`, `--quantizer gptq-ggml-xs|gptq-ggml-nl|gptq-own`, `--layers`; receipts per layer
+  (`layer_LL.json`: per tensor type, stage, layout, match cosine, GPTQ loss, damping raises, seconds; tokens per
+  expert, fallback experts, MLP / routed-output error, peak GPU); determinism block as Qwen4.
+- Tests (`test_alexct_gptq.py`, CPU): tiny dense (Qwen3.8 shape: 3 GDN + 1 full, K heads != V heads) and MoE
+  (Qwen3.6 shape) models with source GGUFs made like llama.cpp's converter (IQ4_XS / IQ4_NL / Q8_0 / F32 mix):
+  forward == transformers (rel 0 / 9e-8); GPTQ beats the source GGUF's direct IQ4 on held-out tokens (dense 0.247 vs
+  0.280, MoE 0.432 vs 0.493 final-hidden rel error); GGUF round trip (types kept, 18 / 33 untouched tensors
+  byte-identical, swapped blocks == cache); same-CPU rerun, `--stream` + `--devices cpu,cpu` bit-identical (80 / 137
+  tensors); fused vs separate gate/up identical codes; GGUF from another checkpoint refused.
+- Assumed, not checked here: GGUF arch strings `qwen35` / `qwen35moe` and config `model_type`
+  `qwen3_5_text` / `qwen3_5_moe_text` for the Qwen3.6 / Qwen3.8 snapshots (it stops with a clear message if not).
+  Without `flash-linear-attention` installed the GDN forward uses transformers' torch fallback (what the
+  determinism claims were tested with); if fla is installed on AS1, check the rerun identity first.
+
+### Asks 2 and 3: low-VRAM mode and `--devices` (Qwen4 and the new driver share `alexct_quant/runtime.py`)
+
+- `--stream`: hidden states, expert weights and finished Hessians wait in pinned CPU memory; expert batches are
+  copied in for the forward and the solve. `--max-gpu-gb X` caps the process (`set_per_process_memory_fraction`) and
+  turns streaming on when the resident estimate is above X. The Qwen4 layer is built on CPU in stream mode, so the
+  `to_empty(device=...)` OOM from the P5000 can't happen there.
+- `--devices cuda:0,cuda:1`: whole expert batches (fixed by `--expert-batch` and the expert list) go to the devices
+  round robin, one thread per device; each expert's H is built from all its tokens on the device that solves it, so
+  nothing is reduced across GPUs. The forward runs on the first device. Mixed GPU models, duplicates and CPU+GPU
+  mixes are refused.
+- Identity contract: same ops on the same device type, only where tensors wait changes. CPU here: Qwen4 tiny
+  152/152 identical vs the old code and vs `--stream --devices cpu,cpu`; `xdev_identity.py` 277/277 identical for
+  `cpu`, `cpu+stream`, `cpu,cpu`, `cpu,cpu+stream`, `cpu+cap0.001` (Qwen4 xs + own, Qwen3.5 dense + MoE, caches and
+  final hidden states).
+- Expected peak GPU memory per layer (formula in `estimate_gib`, 64 x 2048 tokens, `--expert-batch 16`; GiB,
+  resident / stream, `--batch-seqs 4` then `1`). Qwen3.6 and Qwen3.8 configs **assumed** like Qwen3.5-35B-A3B
+  (H 2048, 256 experts, I 512) and Qwen3.5-27B (H 5120, I 17408); `alexct_gptq.py mem SNAPSHOT` prints the real ones:
+
+  | model | resident bs4 | stream bs4 | resident bs1 | stream bs1 |
+  |---|---|---|---|---|
+  | Qwen4-35B-A3B | 19.1 | 5.1 | 17.6 | 3.6 |
+  | Qwen3.6-35B-A3B | 12.8 | 4.8 | 11.0 | 3.0 |
+  | Qwen3.8-27B | 17.5 | 11.4 | 14.3 | 8.2 |
+
+  Qwen4 and Qwen3.6 should fit a 7 GB P5000 cap with `--stream --batch-seqs 1`. Qwen3.8 likely does not: the dense
+  down_proj solve alone needs two fp64 17408^2 matrices (4.5 GiB) plus the MLP weights. Use the 3090s, or a whole
+  16 GB P5000, for Qwen3.8. The estimates are formulas, not measurements; the receipts record the real peak.
+
+### What to run on the GPUs (in this order)
+
+```bash
+git fetch origin claude/project-thread-6jqi55 && git checkout claude/project-thread-6jqi55
+# 1. CPU tests on AS1 (a few minutes each)
+python tools/alexct_quant/tests/test_gptq.py
+python tools/as1/qwen4_builder/test_qwen4_gptq.py
+python tools/as1/alexct_gptq/test_alexct_gptq.py
+# 2. identity on the 3090s: expect N/N identical for every diff
+X=tools/as1/qwen4_builder/xdev_identity.py
+python $X make /tmp/xd
+for s in cuda:0 cuda:0+stream cuda:0+cap6 cuda:0,cuda:1 cuda:0,cuda:1+stream; do python $X run /tmp/xd $s /tmp/xd/$s.json; done
+for s in cuda:0+stream cuda:0+cap6 cuda:0,cuda:1 cuda:0,cuda:1+stream; do python $X diff /tmp/xd/cuda:0.json /tmp/xd/$s.json; done
+python $X run /tmp/xd cuda:0,cuda:2 /tmp/xd/mixed.json   # 3090 + P5000 on one box: must refuse
+# 3. Qwen3.6 probe, layers 0-4, then KLD vs the production GGUF
+python tools/as1/alexct_gptq/alexct_gptq.py calibrate $SNAP_QWEN36 --src-gguf Qwen3.6-35B-A3B-pas8r8-dv64k-rf16.gguf \
+  --cache $CACHE36 --calib-file $CALIB --device cuda:0 --layers 0-4 --check-error --resume
+python tools/as1/alexct_gptq/alexct_gptq.py info --cache $CACHE36
+# full run: drop --layers (or --devices cuda:0,cuda:1); then the GGUF
+python tools/as1/alexct_gptq/alexct_gptq.py gguf --cache $CACHE36 --src-gguf Qwen3.6-35B-A3B-pas8r8-dv64k-rf16.gguf \
+  --out Qwen3.6-35B-A3B-pas8r8-dv64k-rf16-gptq.gguf
+# 4. Qwen3.8 the same way with Qwen3.8-27B-t56gu-dv64k.gguf (3090: resident fits; P5000 7 GB cap: expect OOM)
+# 5. P5000 backup builder (Qwen4 or Qwen3.6): --device cuda:N --stream --batch-seqs 1 --max-gpu-gb 7
+```
+
+Send back: the diffs from step 2, layer 0-4 receipts (match cosines, routed/MLP errors, peak GPU, seconds) and any
+layout error message verbatim, since a layout miss means the production converter differs from the one modelled here.
+
 ## 2026-12-13 00:45 EST — ASKS FOR CODEX (GPT 6.2 Sol), standing in for Claude Duet until 12-13 19:30
 
 You are filling in for Claude Duet (the user's GPU-less coding agent) until Duet is back. Same rules as Duet:
