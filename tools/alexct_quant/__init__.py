@@ -8,6 +8,8 @@ llama.cpp-pascal fork.
   gguf_out.py   llama.cpp writer: replace expert tensors of a source GGUF with IQ4_NL / IQ4_XS blocks, copy the rest
   gguf_map.py   which GGUF tensors to GPTQ and how each is built from HF weights (layout checked against the GGUF)
   moe.py        expert-batch GPTQ engine: routing, per-expert Hessians, batched solves, routed output
+  smoothquant.py  SmoothQuant migration scales for W8A8 / W4A8 exports: per-input statistics, per-family alpha
+                search with receipts, norm folding, fake-quant simulation
   runtime.py    devices (--device / --devices / --stream / --max-gpu-gb), determinism, checkpoint and token readers
 
 Nothing here knows about a model or a checkpoint layout; adapters (tools/as1/qwen4_builder/qwen4_gptq.py for
