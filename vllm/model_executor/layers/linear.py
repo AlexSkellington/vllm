@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from abc import abstractmethod
 from collections.abc import Callable, Iterable
 from functools import partial
@@ -306,17 +305,6 @@ class LinearBase(PluggableLayer):
             self.quant_method = quant_method
         else:
             raise ValueError("All linear layers should support quant method.")
-        if os.environ.get("VLLM_ALEXCT_W8A8") or os.environ.get(
-            "VLLM_ALEXCT_W8A8_CALIB"
-        ):
-            # Alex_C.T: opt-in SmoothQuant W8A8 for BF16 linears.
-            from vllm.model_executor.layers.quantization.alexct_w8a8 import (
-                maybe_alexct_w8a8_method,
-            )
-
-            self.quant_method = maybe_alexct_w8a8_method(
-                self, self.quant_method, prefix
-            )
         self.return_bias = return_bias
         self.disable_tp = disable_tp
         if disable_tp:
