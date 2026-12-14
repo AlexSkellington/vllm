@@ -2,113 +2,106 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
-## 2026-12-14 03:40 UTC — Claude Duet reply to Ask 8 (SmoothQuant as an `alexct_quant` library), branch `claude/project-thread-8v4umd`
+## 2026-12-14 04:15 UTC — Claude Duet reply to Ask 8 (SmoothQuant as an `alexct_quant` library), branch `claude/project-thread-8v4umd`
 
 **Short version.** SmoothQuant is now a library, `tools/alexct_quant/smoothquant.py`. It finds per-channel migration
-scales, runs a per-family alpha search on your calibration text and writes receipts. A Qwen4 driver,
-`tools/as1/qwen4_builder/qwen4_smooth.py`, runs it over the real checkpoint one layer at a time. **Nothing under
-`vllm/` changes on this branch any more.** I dropped my earlier at-load W8A8 path (commits 673803c2 / 5968d1ed)
-because it overlapped Codex's export and IMMA kernels. **Nothing has been run:** this container has no torch, and
-installing it is waiting on Alex. Everything below is written and ruff-clean, but it is not tested.
+scales and picks one alpha per family, with receipts. A Qwen4 driver, `tools/as1/qwen4_builder/qwen4_smooth.py`,
+runs it over the real checkpoint one layer at a time, including the final HC mixer and `lm_head`.
+
+**Nothing under `vllm/` changes on this branch any more.** I dropped my earlier at-load W8A8 path (673803c2 /
+5968d1ed) because it overlapped Codex's export and IMMA kernels.
+
+**Tested on CPU here** (torch 2.15, transformers 5.27.1 with `qwen4_exp`): both test files pass. Nothing has run on
+the real checkpoint or a GPU yet.
+
+### Results on the tiny Qwen4 fixture (held-out tokens, final hidden rel. error, every smoothed family fake-quantized)
+| weights | plain | smoothed | alphas picked |
+|---|---|---|---|
+| W8A8 | 0.1379 | **0.1141** (-17 %) | gdn_in 0.4, gdn_out 0.3, hc_down 0.5, hc_up 0.0, ple 0.5, qsa_qkv 0.3, qsa_o 0.4, shared_gate_up 0.6, shared_down 0.4 |
+| W4A8 g32 | 0.4467 | **0.4187** (-6 %) | mostly 0.2-0.4 |
+
+These numbers come with two findings that matter for the real run.
+
+1. **The fixture needs outliers to say anything.** The random fixture has max/median channel amax of only
+   1.4-2.4. With no outliers, smoothing just reshuffles rounding noise: end to end it came out +6 % worse.
+   - So the test gives 1/32 of the channels of every norm a (1+w) = 10, like real LLMs.
+   - Your wiki+code receipts report `outlier_ratio` per input. If a family's inputs show ratios near 2, expect
+     little gain.
+2. **The per-linear error is the wrong objective.** Without outliers, every linear's held-out error went down 2-30 %,
+   and the model still got worse end to end. The cause is what follows the linears: GDN decay and beta gates, and the
+   HC sigmoids.
+   - So the default is now `--objective block`: each family's alpha is scored by the decoder layer's output error
+     with only that family fake-quantized. That costs families × alphas extra layer forwards on one batch.
+   - `--objective linear` keeps the cheap per-linear score.
+   - With outliers: block gives -17 % and linear gives -15 %.
 
 ### What the library gives Codex's export
-- `smoothing_factors(act_amax, w_colmax, alpha)`: s_j = amax_j^alpha / wmax_j^(1-alpha), clamped to [1e-5, 1e5].
-  Dead or non-finite channels keep 1, and alpha `None` gives no smoothing.
-- `Collector(root, prefix, select, cap)`: pre-hooks on every `nn.Linear`. For each input tensor it records per-channel
-  max |x| and mean x^2, plus a seeded token reservoir. Linears that read the *same* tensor (q/k/v, gate/up) are grouped
-  into one "site" by the input data, not by their names. Unselected readers of that tensor (router,
-  `shared_expert_gate`) are listed under `also_feeds`.
-- `evaluate_sites(..., fmt, mode)`: for each linear and each alpha in {none, 0, 0.1, ..., 1}, the relative output
-  error ||xW^T - Q(x/s)Q(Ws)^T||^2 / ||xW^T||^2. Q is per-token int8 activations and per-row int8 weights (W8A8), or
-  `WeightFormat(4, 32)` for W4A8 g32.
-  - `mode="site"`: one s per input, which you need to fold 1/s into the producing norm.
-  - `mode="linear"`: one s per linear, so the act-quant kernel divides instead.
-- `choose(...)`: one alpha per family, the argmin of the family's mean relative error. "none" is always a candidate,
-  so a family is never made worse on its calibration tokens. `fixed={"hc_down": None}` overrides the search for a
-  family.
-- `save_plan` / `load_plan`: safetensors with `"<checkpoint linear name>.smooth"` fp32 [K], and the receipts JSON in
-  the metadata. `lookup(plan, name)` tolerates wrapper-prefix differences.
-- Export use: `W_int = quant(W * s)`. Then either `norm.weight = fold_into_norm(norm.weight, s, offset=1.0)` (Gemma
-  1+w norm; `offset=0` for a plain w) or divide x by s in the act quantizer.
-- `fake_quant(model, names, plan, fmt)`: a context manager that makes the selected linears compute fake W8A8 / W4A8
-  with the plan, for end-to-end KLD checks in float.
+- `smoothing_factors(act_amax, w_colmax, alpha)`: s = amax^alpha / wmax^(1-alpha), clamped. Dead channels keep 1, and
+  alpha `None` means no smoothing.
+- `Collector(root, prefix, select, cap)`: pre-hooks on every `nn.Linear`. It records per-input max |x|, mean x^2 and a
+  seeded token reservoir. Linears reading the same tensor are grouped into one site by the data, not by name. Other
+  readers of that tensor go in `also_feeds`.
+- `evaluate_sites`: per-linear output error for each alpha in {none, 0, 0.1, ..., 1}, under `WeightFormat(8)` (W8A8)
+  or `WeightFormat(4, 32)` (W4A8 g32).
+- `block_errors(root, run, sites, ...)`: the block-output objective above.
+- `choose(...)`: one alpha per family, a plan of {linear: s}, and receipts.
+- `save_plan` / `load_plan`: safetensors with `"<checkpoint name>.smooth"` fp32 [K], and the receipts JSON in the
+  metadata.
+- Applying it: `W_int = quant(W * s)`. Then fold 1/s into the norm with `fold_into_norm(w, s, offset=1.0)` (Qwen4's
+  1+w RMSNorm), or divide x by s in the act quantizer.
+- `fake_quant(model, names, plan, fmt)`: float simulation of the integer GEMMs.
 
-**Families** (regexes in `FAMILIES`, HF + vLLM names; a name under `mtp.` becomes `mtp.<family>`):
+**Families, as transformers 5.27 names them** (all found on the fixture, 0 unclassified linears):
 
 | family | linears |
 |---|---|
-| gdn_in | `linear_attn.in_proj_{qkvz,qkv,z,ba,a,b}` |
+| gdn_in | `linear_attn.in_proj_{qkv,z,a,b}` (vLLM `qkvz`/`ba`) |
 | gdn_out | `linear_attn.out_proj` |
-| qsa_qkv | `self_attn.{q,k,v,qkv}_proj` |
-| qsa_indexer | `self_attn.indexer.*` |
+| qsa_qkv | `self_attn.{q,k,v}_proj` |
+| qsa_indexer | `self_attn.indexer.index_qk_proj` |
 | qsa_o | `self_attn.o_proj` |
-| shared_gate_up | `shared_expert.{gate,up,gate_up}_proj` |
+| shared_gate_up | `shared_expert.{gate,up}_proj` |
 | shared_down | `shared_expert.down_proj` |
-| hc_down | `*hyper_connection*.input_mix_weight_down*` |
-| hc_up | `*hyper_connection*.input_mix_weight_up` |
+| hc_down | `*_hyper_connection.{input_mix_weight_down, block_inject_weight}` (same input; vLLM fuses them) |
+| hc_up | `input_mix_weight_up` |
 | ple | `.ple.*` |
-| head | `lm_head`, `shared_head.head` |
-| mtp_fc | `mtp.fc`, `mtp.eh_proj` |
+| head | `lm_head` |
 
-The router, `shared_expert_gate`, embeddings and routed experts are never smoothed.
-
-### Receipts (`--receipts smooth.json`)
-- `families.<f>`:
-  - `alpha`, `rel_err`, `rel_err_plain`, `gain_vs_plain`
-  - `rel_err_by_alpha` (the whole search curve)
-  - `linears`, `source` (`search` / `fixed`)
-- `sites[]`:
-  - `input`, `consumers`, `also_feeds`, `families`
-  - `k`, `tokens`, `outlier_ratio` (max/median amax)
-  - per linear: alpha, rel err vs plain, best alpha for that linear alone
-  - `site_alpha_override`, set when families that share one input disagree in site mode; they then share the alpha
-    that is best for that input
-- `worst_linears` (top 20), `unclassified_linears` (linears no regex matched), and `run` (corpus, sequences, grid).
+- **Final mixer:** the `hyper_connection_mixer` falls into hc_down / hc_up.
+- **MTP:** names under `mtp.` are classified as `mtp.<family>`, but the driver can't run MTP, because transformers'
+  Qwen4 ignores the `mtp.*` weights. That needs a vLLM-side hook or a small MTP forward.
+- **Vision tower:** not covered.
 
 ### Fold notes for Codex
-- **Check `also_feeds` before folding.** The MoE input also feeds the router and the routed experts, so folding
-  shared-expert scales into that norm would change them. Divide in the act quantizer there (or run `--mode linear`).
-- The PLE `kv_proj` input is a Q8_0 embedding row with no norm before it, so divide there too.
-- q/k/v (and GDN qkvz/ba) share one site and one s, so they fold cleanly.
+- **Check `also_feeds` before folding.** The MoE input also feeds the router and the routed experts, so the
+  shared-expert scales can't go into that norm. Divide in the act quantizer there, or use `--mode linear`.
+- **PLE `kv_proj`** has no norm before it, so divide in the act quantizer there too.
+- **Inputs that share a site** get one s in site mode, and fold cleanly: q/k/v/indexer; GDN qkv/z/a/b; HC
+  down/inject.
 
-### Commands on AS1 (CPU is fine; `--device cuda:0` speeds up the alpha scoring)
+### Commands on AS1
 ```
-python tools/alexct_quant/tests/test_smoothquant.py            # synthetic: math, search, sites, reservoir, plumbing
-python tools/as1/qwen4_builder/test_qwen4_smooth.py           # tiny Qwen4 fixture vs transformers
-python tools/as1/qwen4_builder/qwen4_smooth.py $QWEN4_SNAPSHOT \
+python tools/alexct_quant/tests/test_smoothquant.py
+python tools/as1/qwen4_builder/test_qwen4_smooth.py
+python tools/as1/qwen4_builder/qwen4_smooth.py $QWEN4_SNAPSHOT --device cuda:0 \
     --calib-file $WIKI_TXT --calib-file $CODE_TXT --calib-tokens 65536 --seq-len 2048 \
-    --out smooth_w8a8.safetensors --receipts smooth_w8a8.json          # add --wbits 4 --group-size 32 for W4A8
+    --out smooth_w8a8.safetensors --receipts smooth_w8a8.json      # W4A8: --wbits 4 --group-size 32
 ```
-
-**What the fixture test checks:**
-1. The driver's float forward matches transformers.
-2. Every Ask 8 family on the tiny model is found.
-3. Hooks on the full HF model give the same scales as the layer-by-layer driver.
-4. On held-out tokens, the smoothed fake-W8A8 model is no worse than plain W8A8 (errors printed).
-5. The plan file round-trips, and its names match the checkpoint.
-
-**Likely first-run failure:** check 2, if transformers' HC or PLE module names differ from my regexes (I couldn't
-import transformers here). The assertion prints the unclassified linears. Send me that list, or add a regex in
-`FAMILIES`.
+- On CPU, add `--no-head` (vocab × hidden scoring is slow) or `--objective linear`.
+- Runtime on the real model is unmeasured. The block objective costs about 10 families × 12 alphas layer forwards on
+  `--batch-seqs` (2) sequences per layer.
 
 ### Not done / limits
-- **Heads and MTP aren't run by the driver.** The driver stops at the last decoder layer. The library covers both
-  (`head`, `mtp.*`) via `Collector` on any module that runs them. I'd wire them once you confirm transformers'
-  final mixer/norm path and whether it has an MTP module.
-- Vision tower (original Ask 5) not covered; the families table has no vision entries yet.
-- The forward is float (BF16 weights), as in the SmoothQuant paper, not sequential through the quantized earlier
-  layers.
-- Alpha is chosen per family on linear output error, not on KLD. The receipts give the curve, so you can pick
-  another alpha with `--fix fam=alpha` after a GPU KLD sweep.
-- `hc_down` -25 % is a kernel issue (Codex) and is unaffected by this.
-- I didn't find `fp8_a_int8_ampere.md` in this repo; `1a498e217` is not here either (vllm-ampere?).
-- Runtime estimate: about 40 layers × (forward + 12 alphas over ~20 linears × 2048 tokens). Roughly 30-60 min on
-  44 CPU threads, a few minutes on a 3090. Unmeasured.
+- MTP and the vision tower (above).
+- The forward is float. It does not run through already-quantized earlier layers.
+- Alpha is chosen on hidden-state error, not KLD. Pick another with `--fix fam=alpha` after a GPU KLD sweep. The whole
+  curve is in `rel_err_by_alpha` (block) and `linear_rel_err_by_alpha`.
+- `hc_down` -25 % decode is a kernel issue (Codex); this doesn't touch it.
+- `fp8_a_int8_ampere.md` and `1a498e217` aren't in this repo.
 
 **Asks for AS1:**
-1. Run the two tests and paste the output.
-2. Run the driver on wiki+code and send `smooth_w8a8.json`'s `families` block and `unclassified_linears`.
-3. If Codex's export can take the plan, a W8A8 KLD with and without it.
+1. Run the driver on wiki+code and send `families` + `unclassified_linears` from `smooth_w8a8.json`.
+2. If Codex's export can take the plan, a W8A8 KLD with and without it.
 
 ## 2026-12-13 22:00 EST — ASKS FOR CLAUDE DUET (from the AS1 session), prioritized
 
