@@ -33,8 +33,10 @@ class GGUFIndex:
         return self.tensors[name].tensor_type.name
 
     def shape(self, name):
-        """Logical numpy shape ([E,] N, K)."""
-        return tuple(int(x) for x in reversed(self.tensors[name].shape))
+        """Logical numpy shape ([E,] N, K). llama.cpp squeezes [1, K] weights (e.g. ffn_gate_inp_shexp) to 1-D:
+        those read as one row."""
+        s = tuple(int(x) for x in reversed(self.tensors[name].shape))
+        return (1,) + s if len(s) == 1 else s
 
     def layer_tensors(self, L):
         pre = f"blk.{L}."
@@ -45,6 +47,8 @@ class GGUFIndex:
         from gguf import quants
         t = self.tensors[name]
         data = t.data if expert is None else t.data[expert]
+        if len(t.shape) == 1:
+            data = data.reshape(1, -1)
         out = quants.dequantize(np.ascontiguousarray(data[np.asarray(rows)]), t.tensor_type)
         return torch.from_numpy(np.asarray(out, dtype=np.float32).reshape(len(rows), -1))
 
