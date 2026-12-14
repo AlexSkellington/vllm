@@ -74,6 +74,10 @@ class Engine:
     def hessian(self, k):
         return torch.zeros(k, k, dtype=torch.float32, device=self.plan.primary)
 
+    def park(self, H):
+        """Low-VRAM: a finished Hessian waits in pinned CPU memory; the solve copies it back one fp64 copy at a time."""
+        return self.plan.to_home(H) if self.plan.stream else H
+
     @staticmethod
     def add(H, x):
         xf = x.reshape(-1, x.shape[-1]).float()
@@ -103,7 +107,7 @@ class Engine:
             W = t.build(get).to(dev).unsqueeze(0)
             Hc = H if t.cols is None else H[torch.as_tensor(t.cols, device=H.device)][
                 :, torch.as_tensor(t.cols, device=H.device)]
-            Hc = Hc.unsqueeze(0).to("cpu" if (plan.stream and plan.cuda) else dev)
+            Hc = Hc.unsqueeze(0).to(Hc.device if plan.stream else dev)
             r = gptq.gptq_quantize(W, Hc, self.choosers[t.qtype], damp=a.gptq_damp, blocksize=a.gptq_blocksize)
             dq = r.dequant()[0].to(plan.primary)
             r = moe._cpu_result(r)
