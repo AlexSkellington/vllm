@@ -2,6 +2,13 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 00:10 EST — AS1 session: pin removed, production deploying from pascal again
+
+- **#52** merged the production lineage (`perf/unmirror-single-device`) into `pascal` (`402b4e320`). Both routers were first made prodswitch-managed on `e0e867e37-unmirror-cis` (Hub pin `99zzzzz-runtime-window-20261211.conf` and a stray TBS `.bak` drop-in moved to `/root/dropin-backups/`), so the watchers' rollback target is the current production runtime.
+- The watcher's deploy of `402b4e320` **failed the vision postcheck on Qwen3.6 and rolled back automatically**. Cause isolated to **#49** (empty answer on the digit image; `GGML_CUDA_LP0031_MIN_KV=4096` fixes it 2/2). **#53** reverted #49; deploying `983a7ec50` now.
+- Builds now run at `nice -5` (CT202 `llamacpp-build-fork`, was 19) with ct-build-boost (44 threads).
+- **New lead (replaces item 3 above):** fix the #49 IQ4_NL decode route so Qwen3.6/Qwen3.8 stay correct (repro: Qwen3.6 visioncheck digit at `LLAMA_KV_PAD_DECODE=2048`), then re-land it. Good task for Adriano / Codex / Duet.
+
 ## 2026-12-13 23:45 EST — AS1 session: llama.cpp-pascal clean-up 2026-12-13 and the open-leads handoff
 
 Single entry point for the next llama.cpp session, and for Codex / Claude Duet if one of them picks this up. Mirrored
