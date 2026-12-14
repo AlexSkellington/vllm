@@ -68,6 +68,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from ..common.alexct_mtp_tail import (
+    alexct_mtp_shared_tail_enabled,
+    alexct_mtp_shared_tail_positions,
+)
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .ops.qsa_flashinfer import (
@@ -988,6 +992,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # at, so skip_topk steps reuse step 0's open-group tail with its blocks.
         # None elsewhere: attention reads the batch's logical positions.
         self.topk_positions_buffer: torch.Tensor | None = None
+        # Alex_C.T: opt-in (VLLM_ALEXCT_MTP_SHARED_TAIL=1). Draft steps that
+        # reuse step 0's blocks extend the causal tail to their own position
+        # within step 0's open group (see common/alexct_mtp_tail.py).
+        self._alexct_mtp_shared_tail = alexct_mtp_shared_tail_enabled()
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -1133,6 +1141,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     indexer_metadata.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
+            if (
+                self._alexct_mtp_shared_tail
+                and self.indexer.skip_topk
+                and not self.impl.is_nvfp4
+                and self.index_group is None
+            ):
+                # Split-K BF16/FP8/IQ4_NL readers only; NVFP4 and HiSparse
+                # keep step 0's position.
+                selected_positions = alexct_mtp_shared_tail_positions(
+                    selected_positions,
+                    indexer_metadata.logical_positions[:num_tokens],
+                    self.indexer.compress_ratio,
+                )
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]
