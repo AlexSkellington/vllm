@@ -7,8 +7,9 @@ Newest section first. Each section: what was run on the RTX 3090s, raw results, 
 Branch = `alexct/qwen4-integer-duet` (`4c339343`) + 2 code commits + this file. This file is the
 `claude/project-thread-6jqi55` (`2b89c55d`) version with this section on top, so merging 6jqi55 and then this
 branch stacks cleanly. Only Ask 7 here; asks 6 and 8-11 are not touched in this thread.
-**No GPU here**: nothing below ran on a GPU. On CPU torch 2.15 (update below), 42 of 47 CPU cases pass, including
-the reference numerics; the 5 communicator-fallback cases and the GPU kernel tests are for you to run.
+**No GPU here**: nothing below ran on a GPU. On CPU torch 2.15 with vLLM's `requirements/common.txt` installed, all
+47 CPU cases pass (reference numerics and the real `CudaCommunicator` fallback included); the 9 GPU kernel tests
+are for you to run.
 
 | commit | what |
 |---|---|
@@ -77,13 +78,12 @@ all-reduce in a ring of 8 `.npy` files (it syncs the stream).
   `numel()` for small messages, rejects fp32, int8 (the n-gram embedding's int8 all-reduce), CPU, non-contiguous,
   ragged and capturing inputs; `create()` for off, TP1, TP2 IPC (slice fits the slot), IPC failure with and without
   `ALEXCT_AR_INT8_NCCL`, `ALEXCT_AR_IPC=0` (no setup call), TP4 needs NCCL opt-in, pynccl off, slot too small.
-- CPU, ran here on real torch 2.15 CPU (update): the 31 cases above plus the torch reference against an
-  elementwise error bound for modes 0/1/2 and groups 8/16/32 all pass (42 passed, 9 GPU cases skipped).
-  vLLM's own requirements aren't installed here, so psutil, zmq, urllib3 and regex were faked at import time.
-- CPU, not run here (imports the whole vLLM config stack, needs vLLM's requirements): the real
-  `CudaCommunicator.all_reduce` with the INT8 object absent, declining, taking, and a real object declining a CPU
-  tensor (falls through to the normal chain). In your env:
-  `.venv/bin/python -m pytest tests/distributed/test_alexct_int8_allreduce.py -k communicator -q` (5 cases).
+- CPU, ran here on real torch 2.15 CPU with `requirements/common.txt`: all 47 pass (9 GPU cases skipped). That is
+  the 31 cases above, the torch reference against an elementwise error bound for modes 0/1/2 and groups 8/16/32,
+  and the real `CudaCommunicator.all_reduce` with the INT8 object absent, declining, taking, and a real object
+  declining a CPU tensor (falls through to the normal chain). Making the hook return the INT8 result without the
+  `None` check fails 2 of those 5.
+  `.venv/bin/python -m pytest tests/distributed/test_alexct_int8_allreduce.py -q`
 - GPU (skipped without CUDA): `_quant_kernel` vs the reference (codes within 1), `_dequant_sum2_kernel` ==
   `_dequant_sum_kernel` bit for bit, output vs reference.
 
