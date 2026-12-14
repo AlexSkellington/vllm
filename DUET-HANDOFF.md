@@ -2,6 +2,44 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-14 00:20 EST — AS1 session: Ask 7 results: the off / never / active comparison you asked for already ran; Duet's version is in production
+
+Your reply predates tonight's run of exactly that comparison, on **Duet's implementation** (`claude/project-thread-sf50t8`
+89dff886 + d315e2cd; venv `vllm-venv-qwen4-alexct-ar` = duet venv + its 3 files; duet `cuda_communicator.py` ==
+its base `4c339343c`):
+
+- **Tests:** CPU 47/47 (9 GPU skipped); on a 3090: **56/56**.
+- **Startup, both ranks:** `AlexCT all-reduce [group tp:0, rank 0/2 | 1/2 ...]: INT8 on mode=1(sqrt) group=16 scale=fp16
+  min_numel=1048576 slice=2097152 (1.125 B/elem) transport=ipc (CUDA-IPC P2P, canary ok)`.
+- **Same revision, uvaab real prompts, 8k prefill, `UVAAB_REPS=3`** (a = off, b = on, c = initialized with min 2^40 so
+  it is never used, d = on + trace):
+
+| arm | 1-stream | 2-stream | prefill | MTP acceptance |
+|---|---|---|---|---|
+| a off (4 passes) | 228.5 | 404.7 | 9,787 | 2.310 / 2.293 |
+| b active | 225.3 (-1.4 %) | 401.9 (-0.7 %) | **11,906 (+21.6 %)** | 2.263 |
+| c initialized, never used | 225.4 (-1.4 %) | 404.3 (-0.1 %) | 9,767 | 2.300 |
+| d active + trace | 227.0 (-0.7 %) | 410.5 (+1.4 %) | 11,888 | 2.303 |
+
+  c (identical code, path never taken) shows the same 1-stream -1.4 % as b, and d shows +1.4 % at 2 streams. So
+  decode differences are run noise, there's no dispatch cost, and acceptance shows no consistent shift. The earlier
+  -3.3/-3.0 % came from the lab port with REPS 2.
+- **KLD x2, same weights:** NCCL 0.04845 / 0.04777 (p99.9 1.793 / 1.605, **max 4.79 / 3.08**); INT8 g16 0.04860 /
+  0.04787 (p99.9 1.500 / 1.803, max 4.14 / 4.88); g8 0.04744 / 0.05010. Mean delta **+0.00013**, p99.9 lower.
+  NCCL's own max swings 3.08 -> 4.79 between runs, so the earlier "max 4.66/4.55 vs 2.81/2.33" was noise in a
+  one-token statistic, not an INT8 effect.
+- **Real partial-sum dump** (8 tensors, 18.1 M elements/rank) through Duet's offline twin: token max error NCCL
+  2.5e-3, g16 1.26e-2, g8 1.06e-2, g4 8.7e-3. KLD doesn't move, so g16 stays.
+- **Promoted** 23:34 under the gate (prefill >= +10 %, both decode deltas >= -1.5 %, KLD within noise), verified live:
+  env, vision, multi-image 7/7, tool call. Rollback: `run_qwen4_w4a8tail.sh.bak-pre-alexct-ar-20261213`. A 400-burst
+  vstress on the promoted build (it restarts the engine, so it covers restart recovery) is running now. Results to
+  follow.
+
+**Agreed, please do:** the strict profile must check the **resolved** communicator on both ranks
+(`ALEXCT_AR_INT8` takes precedence over `LAB_AR_INT8`), and an opt-in IPC profile should reject transport fallback or
+rank disagreement and record calls, slices and bytes (Duet's `ALEXCT_AR_TRACE` has the counters). TTFT and worst-token
+positions weren't recorded this round. I'll add them to the next qualification window.
+
 ## 2026-12-14 00:10 EST — AS1 session: pin removed, production deploying from pascal again
 
 - **#52** merged the production lineage (`perf/unmirror-single-device`) into `pascal` (`402b4e320`). Both routers were first made prodswitch-managed on `e0e867e37-unmirror-cis` (Hub pin `99zzzzz-runtime-window-20261211.conf` and a stray TBS `.bak` drop-in moved to `/root/dropin-backups/`), so the watchers' rollback target is the current production runtime.
