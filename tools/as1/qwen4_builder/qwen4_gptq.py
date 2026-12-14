@@ -32,7 +32,6 @@ import argparse
 import hashlib
 import json
 import os
-import struct
 import sys
 import time
 from pathlib import Path
@@ -40,80 +39,16 @@ from pathlib import Path
 import numpy as np
 import torch
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")   # Alex_C.T: --device cuda:N = nvidia-smi index N (never a production card by accident)
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")   # deterministic cuBLAS
-
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parents[1]
 sys.path.insert(0, str(TOOLS))
-from alexct_quant import gptq, iq4  # noqa: E402
+from alexct_quant import gptq, iq4, moe  # noqa: E402
+from alexct_quant.runtime import (GIB, SafeTensorsMap, add_device_args, calib_tokens, determinism,  # noqa: E402,F401
+                                  layer_ranges, log, plan_from_args)
 
 LAYER_PREFIX = "model.language_model.layers.{}."
 EMBED = "model.language_model.embed_tokens.weight"
 CHOICES = ("gptq-own", "gptq-ggml-xs", "gptq-ggml-nl")
-
-
-def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
-
-
-def layer_ranges(text, n):
-    if text in (None, "", "all"):
-        return list(range(n))
-    if text == "none":
-        return []
-    out = []
-    for r in text.split(","):
-        lo, _, hi = r.partition("-")
-        out += range(int(lo), int(hi or lo) + 1)
-    return sorted(set(out))
-
-
-# ---------------------------------------------------------------------------------------------------- weights
-
-
-class SafeTensorsMap:
-    """Lazy reads from a sharded safetensors snapshot: whole tensors via safetensors, rows via numpy memmap."""
-
-    DT = {"BF16": (np.uint16, torch.bfloat16), "F16": (np.float16, None), "F32": (np.float32, None),
-          "I64": (np.int64, None), "I32": (np.int32, None)}
-
-    def __init__(self, root):
-        self.root = Path(root)
-        index = json.loads((self.root / "model.safetensors.index.json").read_text())
-        self.where = index["weight_map"]
-        self._hdr = {}
-        self._mm = {}
-
-    def header(self, shard):
-        if shard not in self._hdr:
-            with open(self.root / shard, "rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                self._hdr[shard] = (8 + n, json.loads(f.read(n)))
-        return self._hdr[shard]
-
-    def shape(self, name):
-        return self.header(self.where[name])[1][name]["shape"]
-
-    def get(self, name, dtype=torch.float32):
-        from safetensors import safe_open
-        with safe_open(self.root / self.where[name], framework="pt", device="cpu") as f:
-            t = f.get_tensor(name)
-            return t.to(dtype) if dtype is not None and t.is_floating_point() else t
-
-    def rows(self, name, idx):
-        """Rows idx (sorted int64 numpy) of a 2-D tensor, as float32 torch [len(idx), cols]."""
-        shard = self.where[name]
-        base, hdr = self.header(shard)
-        meta = hdr[name]
-        npdt, tdt = self.DT[meta["dtype"]]
-        if shard not in self._mm:
-            self._mm[shard] = np.memmap(self.root / shard, dtype=np.uint8, mode="r")
-        lo, hi = meta["data_offsets"]
-        arr = self._mm[shard][base + lo:base + hi].view(npdt).reshape(meta["shape"])
-        out = np.ascontiguousarray(arr[idx])
-        t = torch.from_numpy(out.view(np.int16) if tdt is torch.bfloat16 else out)
-        return (t.view(torch.bfloat16) if tdt is torch.bfloat16 else t).float()
 
 
 _DEV = torch.device("cpu")   # Alex_C.T 2026-12-13: --device (cuda runs the layer forward, H and GPTQ on a GPU)
@@ -157,7 +92,7 @@ def text_config(snapshot):
     return tc
 
 
-def build_layer(tc, L, st):
+def build_layer(tc, L, st, device=None):
     """transformers' decoder layer L in fp32 with the snapshot's weights (PLE table replaced by ShardedRows)."""
     from transformers.models.qwen4_exp import modeling_qwen4_exp as m
     with torch.device("meta"):
@@ -171,7 +106,7 @@ def build_layer(tc, L, st):
         sd[name[len(prefix):]] = st.get(name, None)
     if layer.ple is not None:
         layer.ple.ple_embedding.ngram_embedding = ShardedRows(st, ple_prefix)
-    layer = layer.to_empty(device=_DEV).float()
+    layer = layer.to_empty(device=_DEV if device is None else device).float()
     params = dict(layer.state_dict())
     computed = {k for k in params if k.startswith("ple.ple_embedding.") and k.split(".")[-1] in (
         "layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")}
@@ -263,32 +198,7 @@ def chooser_for(args):
 
 
 def tokens(args, tc):
-    """[S, seq_len] int64 calibration tokens from --calib-file (.txt tokenized with the snapshot's tokenizer,
-    .npy / .json token ids); sequences are taken evenly across the corpus."""
-    n_seq = max(1, args.calib_tokens // args.seq_len)
-    files = [Path(p) for p in args.calib_file]
-    ids = []
-    for p in files:
-        if p.suffix == ".npy":
-            ids.append(np.load(p).reshape(-1))
-        elif p.suffix == ".json":
-            ids.append(np.asarray(json.loads(p.read_text())).reshape(-1))
-        else:
-            from transformers import AutoTokenizer
-            tok = AutoTokenizer.from_pretrained(args.tokenizer or args.snapshot)
-            ids.append(np.asarray(tok(p.read_text(encoding="utf-8"))["input_ids"]))
-    ids = np.concatenate(ids).astype(np.int64)
-    have = ids.size // args.seq_len
-    if have == 0:
-        raise ValueError(f"calibration corpus has {ids.size} tokens < one sequence of {args.seq_len}")
-    if have < n_seq:
-        log(f"note: corpus gives {have} sequences of {args.seq_len}, asked for {n_seq}; using {have}")
-        n_seq = have
-    pick = np.linspace(0, have - 1, n_seq).round().astype(np.int64)
-    seqs = ids[:have * args.seq_len].reshape(have, args.seq_len)[pick]
-    if (seqs >= tc.vocab_size).any() or (seqs < 0).any():
-        raise ValueError("token id outside the vocabulary")
-    return torch.from_numpy(seqs)
+    return calib_tokens(args, tc.vocab_size)
 
 
 def fallback_importance(args, L, projection, k, own_imp, count):
@@ -327,56 +237,83 @@ def save_layer(cache, L, res, meta):
 
 
 def load_layer(cache, L):
-    """{proj: gptq.Result} and meta for a cached layer, or None."""
+    """{proj: gptq.Result} (CPU tensors) and meta for a cached layer, or None."""
     from safetensors import safe_open
     p = Path(cache) / f"layer_{L:02d}.safetensors"
     if not p.is_file():
         return None
     out = {}
-    with safe_open(p, framework="pt") as f:
+    with safe_open(p, framework="pt", device="cpu") as f:
         meta = json.loads(f.metadata()["meta"])
         keys = set(f.keys())
         for proj in ("gate_up", "down"):
-            packed = f.get_tensor(f"{proj}.idx").to(_DEV)      # Alex_C.T: resume on GPU (dequant grid lives on _DEV)
+            packed = f.get_tensor(f"{proj}.idx")
             idx = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
             get = (lambda k: f.get_tensor(k) if k in keys else None)
-            out[proj] = gptq.Result(idx, f.get_tensor(f"{proj}.scale").to(_DEV), get(f"{proj}.dh"), get(f"{proj}.ls"),
+            out[proj] = gptq.Result(idx, f.get_tensor(f"{proj}.scale"), get(f"{proj}.dh"), get(f"{proj}.ls"),
                                     {"fallback": f.get_tensor(f"{proj}.fallback").bool(),
                                      "count": f.get_tensor(f"{proj}.count")})
     return out, meta
 
 
-def quantize_projection(args, L, proj, W, acc, chooser):
-    k = W.shape[-1]
-    imp_own = acc.importance()
-    projection = "down_proj" if proj == "down" else "gate_proj"     # gate and up share the imatrix input rows
-    fb_imp = fallback_importance(args, L, projection, k, imp_own, acc.count)
+def estimate_gib(tc, args, stream):
+    """Expected peak GPU memory (GiB) of one Qwen4 layer: the resident path keeps hidden states, all fp32 experts and
+    their dequantized copies on the GPU; streaming keeps the MoE input x, one expert batch and its solve."""
+    T = max(1, args.calib_tokens // args.seq_len) * args.seq_len
+    H, hc, E, I = tc.hidden_size, tc.hc_count, tc.num_experts, tc.moe_intermediate_size
+    B = args.expert_batch
+    f = 4 / GIB
+    x = T * H * f
+    solve = B * (H * H * f + 2 * H * H * 2 * f) + B * 2 * I * H * 3 * f     # H fp32, 2 fp64 factors, W/W1/Err copies
+    heads = getattr(tc, "num_attention_heads", 16)
+    scores = args.batch_seqs * heads * args.seq_len ** 2 * f * 2
+    other = 0.5                                                                # attention / GDN / PLE weights, routing
+    if stream:
+        return round(x + solve + scores + other, 2)
+    hidden = 2 * T * hc * H * f                                                # h + hyper streams
+    experts = 2 * E * 3 * I * H * f                                            # fp32 originals + dequantized
+    return round(hidden + x + experts + solve + scores + other, 2)
+
+
+def place_layer(layer, plan):
+    """Expert weights to home (pinned CPU when streaming), everything else to the primary device."""
+    ex = layer.mlp.experts
+    wgu, wd = ex.gate_up_proj.data, ex.down_proj.data
+    if plan.stream:
+        ex.gate_up_proj = ex.down_proj = None
+        layer.to(plan.primary)
+        wgu, wd = plan.to_home(wgu), plan.to_home(wd)
+    return wgu, wd
+
+
+def quantize_moe(args, plan, L, W, inputs, routing, chooser, key, quant, k):
+    """GPTQ (quant) or the direct search (an unselected layer) of one expert weight through the shared engine."""
+    count, sumsq = moe.expert_stats(W.shape[0], k, inputs, routing, plan.primary)
+    own = moe.importance(count, sumsq)
     t0 = time.time()
-    min_tokens = k if args.min_expert_tokens is None else args.min_expert_tokens
-    r = gptq.quantize_experts(W, acc.H, acc.count, chooser, min_tokens=min_tokens, fallback_imp=fb_imp,
-                              damp=args.gptq_damp, blocksize=args.gptq_blocksize, batch=args.expert_batch)
-    r.stats["count"] = acc.count.clone()
+    if quant:
+        projection = "down_proj" if key == "down" else "gate_proj"     # gate and up share the imatrix input rows
+        fb = fallback_importance(args, L, projection, k, own, count)
+        min_tokens = k if args.min_expert_tokens is None else args.min_expert_tokens
+    else:
+        fb = torch.where(count.unsqueeze(-1) > 0, own, torch.ones_like(own))
+        min_tokens = float("inf")
+    res, Wq = moe.quantize(plan, W, [moe.Part(key, None, chooser)], inputs, count, fb, min_tokens=min_tokens,
+                           damp=args.gptq_damp, blocksize=args.gptq_blocksize, batch=args.expert_batch)
+    r = res[key]
+    r.stats["count"] = count
     r.stats["seconds"] = time.time() - t0
-    return r
-
-
-def direct_projection(W, acc, chooser):
-    imp = torch.where(acc.count.unsqueeze(-1) > 0, acc.importance(), torch.ones(W.shape[0], W.shape[-1]))
-    return gptq.quantize_direct(W, imp, chooser)
+    return r, Wq
 
 
 def calibrate(args):
     global _DEV
-    _DEV = torch.device(getattr(args, "device", "cpu"))
-    if _DEV.type == "cuda":
-        torch.cuda.set_device(_DEV)
-        torch.set_default_device(_DEV)
-    # Alex_C.T: same output on every device -> no TF32, highest fp32 matmul precision, deterministic kernels
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.set_float32_matmul_precision("highest")
-    torch.use_deterministic_algorithms(True, warn_only=True)
     tc = text_config(args.snapshot)
+    plan = plan_from_args(args, lambda s: estimate_gib(tc, args, s))
+    P = _DEV = plan.primary
+    if P.type == "cuda":
+        torch.set_default_device(P)         # transformers' layer code creates tensors without a device
+    determinism()
     st = SafeTensorsMap(args.snapshot)
     cache = Path(args.cache)
     cache.mkdir(parents=True, exist_ok=True)
@@ -389,7 +326,8 @@ def calibrate(args):
     S, T = ids.shape
     log(f"calibration: {S} x {T} tokens, layers 0..{last} ({len(layers)} GPTQ), {args.quantizer} "
         f"format {args.format}, damp {args.gptq_damp}, blocksize {args.gptq_blocksize}, min tokens "
-        f"{args.min_expert_tokens or 'K'}, {torch.get_num_threads()} threads")
+        f"{args.min_expert_tokens or 'K'}, {torch.get_num_threads()} threads, {plan.describe()}, estimated peak "
+        f"{estimate_gib(tc, args, plan.stream)} GiB per GPU")
     run_cfg = {k: v for k, v in vars(args).items() if k in (
         "quantizer", "format", "gptq_damp", "gptq_blocksize", "min_expert_tokens", "seq_len", "steps", "refit",
         "fma", "forward_unselected")}
@@ -399,28 +337,32 @@ def calibrate(args):
     start = 0
     h = None
     if args.resume and state_file.is_file():
-        saved = torch.load(state_file, map_location=_DEV)
+        saved = torch.load(state_file, map_location="cpu")
         if saved["run"] != run_cfg:
             raise ValueError("cache was made with other settings; use a new --cache or drop --resume")
-        start, h = saved["next_layer"], saved["h"]
+        start, h = saved["next_layer"], plan.to_home(saved["h"])
         log(f"resuming at layer {start}")
     if h is None:
         emb = st.get(EMBED, torch.float32)
-        h = emb[ids.cpu()].repeat(1, 1, tc.hc_count).to(_DEV)          # [S, T, hc * H]
+        h = plan.to_home(emb[ids].repeat(1, 1, tc.hc_count))          # [S, T, hc * H]
         del emb
-    ctxs = [Context(tc, ids[b:b + args.batch_seqs].to(_DEV)) for b in range(0, S, args.batch_seqs)]
+    bs = args.batch_seqs
+    ctxs = [Context(tc, ids[b:b + bs].to(P)) for b in range(0, S, bs)]
     for L in range(start, last + 1):
         t0 = time.time()
-        layer = build_layer(tc, L, st)
+        plan.reset_peak()
+        layer = build_layer(tc, L, st, torch.device("cpu") if plan.stream else P)
+        wgu, wd = place_layer(layer, plan)
         quant = L in layers
         cached = load_layer(cache, L) if quant else None
         xs, hyps, injs = [], [], []
         with torch.no_grad():
-            for b, ctx in zip(range(0, S, args.batch_seqs), ctxs):
-                x, hyper, inj = attention_half(layer, h[b:b + args.batch_seqs], ctx)
+            for b, ctx in zip(range(0, S, bs), ctxs):
+                x, hyper, inj = attention_half(layer, h[b:b + bs].to(P), ctx)
                 xs.append(x.reshape(-1, x.shape[-1]))
-                hyps.append(hyper)
-                injs.append(inj)
+                hyps.append(plan.to_home(hyper))
+                injs.append(plan.to_home(inj))
+                del x, hyper, inj
             del h
             x = torch.cat(xs)
             del xs
@@ -428,82 +370,76 @@ def calibrate(args):
             ta = time.time()
             E = layer.mlp.experts.num_experts
             act = layer.mlp.experts.act_fn
-            wgu = layer.mlp.experts.gate_up_proj.data
-            wd = layer.mlp.experts.down_proj.data
             I = wd.shape[-1]
-            meta = None
+            routing = moe.Routing(topi, topw, E)
+            xo = moe.OnDevice(x)
+            for d in plan.devices:
+                xo.on(d)
+                routing.rows(0, d)
+            meta = to_save = None
             if quant and cached is not None:
                 res, meta = cached
                 for k in ("quantizer", "format"):
                     if meta["run"][k] != run_cfg[k]:
                         raise ValueError(f"layer {L} cache has {k}={meta['run'][k]}, asked {run_cfg[k]}")
-                wgu_q, wd_q = res["gate_up"].dequant().to(_DEV), res["down"].dequant().to(_DEV)
+                wgu_q, wd_q = plan.to_home(res["gate_up"].dequant()), plan.to_home(res["down"].dequant())
                 log(f"layer {L}: cached")
             elif quant or args.forward_unselected == "direct":
-                acc = gptq.HessianAccumulator(E, x.shape[-1], device=_DEV)
-                acc.add(x, topi)
-                if quant:
-                    r_gu = quantize_projection(args, L, "gate_up", wgu, acc, chooser)
-                else:
-                    r_gu = direct_projection(wgu, acc, chooser)
-                del acc
-                wgu_q = r_gu.dequant()
-                # down input: SwiGLU of the quantized gate/up
-                acc_d = gptq.HessianAccumulator(E, I, device=_DEV)
-                flat = topi.reshape(-1)
-                order = torch.argsort(flat, stable=True)
-                tok = torch.arange(x.shape[0]).repeat_interleave(topi.shape[1])[order]
-                experts, counts = torch.unique_consecutive(flat[order], return_counts=True)
-                s = 0
-                for e, c in zip(experts.tolist(), counts.tolist()):
-                    gu = x[tok[s:s + c]] @ wgu_q[e].t()
-                    acc_d.add_dense(e, act(gu[:, :I]) * gu[:, I:])
-                    s += c
-                if quant:
-                    r_d = quantize_projection(args, L, "down", wd, acc_d, chooser)
-                else:
-                    r_d = direct_projection(wd, acc_d, chooser)
-                wd_q = r_d.dequant()
+                r_gu, wgu_q = quantize_moe(args, plan, L, wgu, lambda e, d: xo.on(d)[routing.rows(e, d)], routing,
+                                           chooser, "gate_up", quant, x.shape[-1])
+
+                def down_in(e, d):                  # down input: SwiGLU of the quantized gate/up
+                    gu = xo.on(d)[routing.rows(e, d)] @ wgu_q[e].to(d).t()
+                    return act(gu[:, :I]) * gu[:, I:]
+
+                r_d, wd_q = quantize_moe(args, plan, L, wd, down_in, routing, chooser, "down", quant, I)
                 if quant:
                     fb = {p: int(r.stats["fallback"].sum()) for p, r in (("gate_up", r_gu), ("down", r_d))}
-                    cnt = acc_d.count
+                    cnt = r_d.stats["count"]
                     meta = {"layer": L, "run": run_cfg, "layer_type": layer.layer_type,
                             "tokens": int(x.shape[0]), "top_k": int(topi.shape[1]),
                             "tokens_per_expert": {"min": int(cnt.min()), "median": float(cnt.float().median()),
                                                   "max": int(cnt.max()), "zero": int((cnt == 0).sum()),
                                                   "histogram_log2": np.bincount(
-                                                      np.floor(np.log2(cnt.cpu().numpy() + 1)).astype(int)).tolist()},
+                                                      np.floor(np.log2(cnt.numpy() + 1)).astype(int)).tolist()},
                             "fallback_experts": fb,
-                            "gptq_loss_sum": {p: float(np.nansum(r.stats["gptq_loss"].cpu().numpy()))
+                            "gptq_loss_sum": {p: float(np.nansum(r.stats["gptq_loss"].numpy()))
                                               for p, r in (("gate_up", r_gu), ("down", r_d))},
                             "damp_raised": {p: int((r.stats["damp"] > args.gptq_damp * 1.5).sum())
                                             for p, r in (("gate_up", r_gu), ("down", r_d))},
                             "seconds": {"forward_attention": round(ta - t0, 1),
                                         "gptq_gate_up": round(r_gu.stats["seconds"], 1),
-                                        "gptq_down": round(r_d.stats["seconds"], 1)}}
-                    save_layer(cache, L, {"gate_up": r_gu, "down": r_d}, meta)
-                del acc_d
+                                        "gptq_down": round(r_d.stats["seconds"], 1)},
+                            "devices": plan.describe()}
+                    to_save = {"gate_up": r_gu, "down": r_d}
+                del r_gu, r_d
             else:
                 wgu_q, wd_q = wgu, wd
-            out = routed(x, topi, topw, wgu_q, wd_q, act) + shared_expert(layer.mlp, x)
+            out = moe.routed_output(plan, x, routing, wgu_q, wd_q, act) + shared_expert(layer.mlp, x)
             if quant and args.check_error:
-                ref = routed(x, topi, topw, wgu, wd, act)
+                ref = moe.routed_output(plan, x, routing, wgu, wd, act)
                 rel = float((out - shared_expert(layer.mlp, x) - ref).norm() / ref.norm())
                 meta = meta or {}
                 meta["routed_output_rel_error"] = rel
                 log(f"layer {L}: routed output rel. error {rel:.4f}")
+                del ref
             # Alex_C.T: free the fp32 + dequantized experts of this layer before the next hidden state is built
             # (a 131072-token run OOMed a 24 GB 3090 here at layer 2: 4 GiB cat on top of ~18 GiB live)
-            wgu_q = wd_q = wgu = wd = r_gu = r_d = ref = None
+            del wgu_q, wd_q, wgu, wd, xo, routing
             out = out.view(S, T, -1)
-            h = torch.cat([combine(hyps[i], injs[i], out[b:b + args.batch_seqs])
-                           for i, b in enumerate(range(0, S, args.batch_seqs))])
+            h = plan.empty_home(S, T, hyps[0].shape[-1])
+            for i, b in enumerate(range(0, S, bs)):
+                h[b:b + bs] = combine(hyps[i].to(P), injs[i].to(P), out[b:b + bs])
             del hyps, injs, x, out
         del layer
+        if to_save is not None:
+            meta["peak_gpu_gib"] = plan.peak_gib()
+            save_layer(cache, L, to_save, meta)
         log(f"layer {L} done in {time.time() - t0:.0f} s" + (
-            f" (fallback experts {meta['fallback_experts']})" if meta and "fallback_experts" in meta else ""))
+            f" (fallback experts {meta['fallback_experts']})" if meta and "fallback_experts" in meta else "")
+            + (f", peak GPU {plan.peak_gib()} GiB" if plan.cuda else ""))
         if args.resume and L < last:
-            torch.save({"run": run_cfg, "next_layer": L + 1, "h": h}, state_file.with_suffix(".tmp"))
+            torch.save({"run": run_cfg, "next_layer": L + 1, "h": h.cpu()}, state_file.with_suffix(".tmp"))
             os.replace(state_file.with_suffix(".tmp"), state_file)
     if args.save_final is not None:
         torch.save(h, args.save_final)
@@ -589,7 +525,7 @@ def add_args(p):
     p.add_argument("--refit", type=int, default=2)
     p.add_argument("--fma", action="store_true")
     p.add_argument("--threads", type=int, default=os.cpu_count())
-    p.add_argument("--device", default="cpu", help="cpu or cuda[:N]: layer forward, H and GPTQ on that device")
+    add_device_args(p)
     p.add_argument("--resume", action="store_true", help="checkpoint the hidden state after each layer; resume")
     p.add_argument("--check-error", action="store_true", help="log each layer's routed-output relative error")
     p.add_argument("--save-final", type=Path, help=argparse.SUPPRESS)

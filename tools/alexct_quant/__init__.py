@@ -6,6 +6,10 @@ llama.cpp-pascal fork.
   gptq.py       GPTQ on a codebook: Hessian accumulation, damping, Cholesky, column walk with error propagation,
                 batched over experts; falls back to the diagonal (imatrix) search for experts with few tokens
   gguf_out.py   llama.cpp writer: replace expert tensors of a source GGUF with IQ4_NL / IQ4_XS blocks, copy the rest
+  gguf_map.py   which GGUF tensors to GPTQ and how each is built from HF weights (layout checked against the GGUF)
+  moe.py        expert-batch GPTQ engine: routing, per-expert Hessians, batched solves, routed output
+  runtime.py    devices (--device / --devices / --stream / --max-gpu-gb), determinism, checkpoint and token readers
 
 Nothing here knows about a model or a checkpoint layout; adapters (tools/as1/qwen4_builder/qwen4_gptq.py for
-Qwen4) feed it weights, Hessians and importance and take codes and scales back."""
+Qwen4, tools/as1/alexct_gptq/qwen35.py for Qwen3.6 / Qwen3.8) feed it weights, Hessians and importance and take
+codes and scales back."""
