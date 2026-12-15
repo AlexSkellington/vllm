@@ -22,6 +22,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_iq4_nl import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.ops.iq4_nl_kv import (
+    IQ4_NL_KV_DOT_DP4A,
     IQ4_NL_KV_PLANAR,
     IQ4_NL_KV_V2_K,
     IQ4_NL_KV_V2_V,
@@ -29,6 +30,7 @@ from vllm.v1.attention.ops.iq4_nl_kv import (
     load_iq4_nl,
     pv_iq4_v2,
     quantize_iq4_query,
+    score_iq4_dp4a,
     score_iq4_int8,
     score_iq4_int8_v2,
 )
@@ -153,6 +155,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     IQ4_V2_K: tl.constexpr = False,
     IQ4_V2_V: tl.constexpr = False,
     IQ4_PLANAR: tl.constexpr = False,
+    IQ4_DP4A: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -188,7 +191,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
     if query.dtype == tl.uint8:
         query = _maybe_dequant(query)
-    if IQ4_NL:
+    if IQ4_DP4A:
+        query_rows = q_ptr + row * stride_q_row
+        query_rows += (first_head + head_offsets) * stride_q_head
+    elif IQ4_NL:
         query_i8, query_scale = quantize_iq4_query(query, BLOCK_M, HEAD_DIM)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
@@ -249,7 +255,18 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         key_rows += kv_head * stride_k_head
         value_rows += kv_head * stride_v_head
-        if IQ4_V2_K:
+        if IQ4_DP4A:
+            scores = score_iq4_dp4a(
+                query_rows,
+                head_offsets < GROUP_SIZE,
+                key_rows,
+                valid,
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+                IQ4_PLANAR,
+            )
+        elif IQ4_V2_K:
             scores = score_iq4_int8_v2(
                 query_i8, query_scale, key_rows, valid, HEAD_DIM, IQ4_PLANAR
             )
@@ -1031,9 +1048,10 @@ def _qsa_sparse_paged_splitk(
         if physical_indices
         else 0,
         IQ4_NL=iq4_nl,
-        IQ4_V2_K=iq4_nl and IQ4_NL_KV_V2_K,
+        IQ4_V2_K=iq4_nl and IQ4_NL_KV_V2_K and not IQ4_NL_KV_DOT_DP4A,
         IQ4_V2_V=iq4_nl and IQ4_NL_KV_V2_V,
         IQ4_PLANAR=iq4_nl and IQ4_NL_KV_PLANAR,
+        IQ4_DP4A=iq4_nl and IQ4_NL_KV_DOT_DP4A,
         num_warps=partial_warps,
         num_stages=1 if iq4_nl else 2,
         launch_pdl=use_pdl,
@@ -1224,9 +1242,10 @@ def warmup_qsa_sparse_paged_attention(
             if physical_indices
             else 0,
             IQ4_NL=is_iq4_nl,
-            IQ4_V2_K=is_iq4_nl and IQ4_NL_KV_V2_K,
+            IQ4_V2_K=is_iq4_nl and IQ4_NL_KV_V2_K and not IQ4_NL_KV_DOT_DP4A,
             IQ4_V2_V=is_iq4_nl and IQ4_NL_KV_V2_V,
             IQ4_PLANAR=is_iq4_nl and IQ4_NL_KV_PLANAR,
+            IQ4_DP4A=is_iq4_nl and IQ4_NL_KV_DOT_DP4A,
             num_warps=warps,
             num_stages=1 if is_iq4_nl else 2,
             launch_pdl=use_pdl,
