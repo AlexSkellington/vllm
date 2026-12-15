@@ -22,6 +22,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from ..utils import StatelessProcessGroup
+from . import alexct_int8_allreduce as _alexct_i8
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
@@ -111,6 +112,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
+
+        # AlexCT INT8 all-reduce for prefill-sized eager messages (opt-in,
+        # ALEXCT_AR_INT8=1). Tried before every other backend in all_reduce().
+        self.alexct_ar_int8: _alexct_i8.AlexCTInt8AllReduce | None = None
+        self.alexct_ar_int8_status = "off (not a TP group)"
+        if unique_name.split(":")[0] == "tp" and self.world_size > 1:
+            self._init_alexct_ar_int8()
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
@@ -209,6 +217,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if self.world_size > 1:
             self._log_all_reduce_backend_selection()
+        if unique_name.split(":")[0] == "tp" and self.world_size > 1:
+            self._log_alexct_ar_int8()
+            if _alexct_i8.CONFIG.trace:
+                self._install_alexct_ar_trace()
 
         if self.use_all2all:
             if self.all2all_backend in ("naive", "allgather_reducescatter"):
@@ -327,6 +339,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         depends on the input tensor.
         """
         all_potential_ar_backends = [
+            "ALEXCT_INT8",
             "FLASHINFER_PCIE_IPC",
             "FLASHINFER",
             "NCCL_SYMM_MEM",
@@ -336,7 +349,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "SYMM_MEM",
             "PYNCCL",
         ]
+        enabled_ar_backends = self._enabled_all_reduce_backends()
+        logger.info_once(
+            "Using %s all-reduce backends (in dispatch order) for group "
+            "'%s' out of potential backends: %s.",
+            "[" + ", ".join(f"'{b}'" for b in enabled_ar_backends) + "]",
+            self.unique_name or "<unnamed>",
+            "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
+            scope="global",
+        )
+
+    def _enabled_all_reduce_backends(self) -> list[str]:
         enabled_ar_backends: list[str] = []
+        if getattr(self, "alexct_ar_int8", None) is not None:
+            enabled_ar_backends.append("ALEXCT_INT8")
         if (
             self.fi_pcie_ipc_ar_comm is not None
             and not self.fi_pcie_ipc_ar_comm.disabled
@@ -382,21 +408,92 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("SYMM_MEM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
+        return enabled_ar_backends
 
-        logger.info_once(
-            "Using %s all-reduce backends (in dispatch order) for group "
-            "'%s' out of potential backends: %s.",
-            "[" + ", ".join(f"'{b}'" for b in enabled_ar_backends) + "]",
+    def _init_alexct_ar_int8(self) -> None:
+        try:
+            ar, status = _alexct_i8.AlexCTInt8AllReduce.create(
+                _alexct_i8.CONFIG,
+                cpu_group=self.cpu_group,
+                device=self.device,
+                rank=self.rank_in_group,
+                world=self.world_size,
+                pynccl_comm=self.pynccl_comm,
+            )
+        except Exception:
+            logger.exception("AlexCT INT8 all-reduce setup failed")
+            ar, status = None, "off (setup raised, see the traceback above)"
+        self.alexct_ar_int8 = ar
+        self.alexct_ar_int8_status = status
+
+    def _log_alexct_ar_int8(self) -> None:
+        """One line per rank: INT8 mode, transport and the fallback chain."""
+        ar = self.alexct_ar_int8
+        detail = ar.describe() if ar is not None else ""
+        logger.info(
+            "AlexCT all-reduce [group %s, rank %d/%d, global rank %d, device %s]: "
+            "INT8 %s%s; dispatch %s",
             self.unique_name or "<unnamed>",
-            "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
-            scope="global",
+            self.rank_in_group,
+            self.world_size,
+            self.global_rank,
+            self.device,
+            self.alexct_ar_int8_status,
+            f" {detail}" if detail else "",
+            " > ".join(self._enabled_all_reduce_backends()) or "torch.distributed",
         )
+
+    def _install_alexct_ar_trace(self) -> None:
+        """ALEXCT_AR_TRACE=1: count all-reduces that reach Python, by capture
+        state and size, and log the counts every 20000 calls. Calls replayed
+        inside a CUDA graph never get here, so a count that keeps rising
+        during steady decode means eager steps. Debug only."""
+        import collections
+        import time
+
+        inner = self.all_reduce
+        counts: collections.Counter = collections.Counter()
+        t0 = [time.monotonic(), 0]
+        min_numel = (
+            self.alexct_ar_int8.min_numel if self.alexct_ar_int8 is not None else -1
+        )
+
+        def traced(input_):
+            n = input_.numel()
+            capturing = torch.cuda.is_current_stream_capturing()
+            if n >= min_numel >= 0:
+                size = "int8-eligible"
+            elif n < 4096:
+                size = "<4K"
+            elif n < 65536:
+                size = "<64K"
+            else:
+                size = ">=64K"
+            counts[("capture" if capturing else "eager", size)] += 1
+            t0[1] += 1
+            if t0[1] % 20000 == 0:
+                logger.info(
+                    "AlexCT AR trace rank %d: %d Python all-reduces in %.1f s: %s",
+                    self.rank_in_group,
+                    t0[1],
+                    time.monotonic() - t0[0],
+                    dict(sorted(counts.items())),
+                )
+            return inner(input_)
+
+        self.all_reduce = traced  # type: ignore[method-assign]
 
     @property
     def supports_sharded_sequential_sampling(self) -> bool:
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
     def all_reduce(self, input_):
+        # AlexCT INT8 path first. Size first: one compare for decode messages.
+        i8 = self.alexct_ar_int8
+        if i8 is not None and input_.numel() >= i8.min_numel:
+            out = i8.maybe_all_reduce(input_)
+            if out is not None:
+                return out
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -875,6 +972,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        # Drop the INT8 path (and its IPC mapping) before the communicators
+        # it may fall back on.
+        self.alexct_ar_int8 = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
