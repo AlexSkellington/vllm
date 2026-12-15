@@ -46,6 +46,10 @@ _V2 = _env("VLLM_IQ4_NL_KV_V2")
 IQ4_NL_KV_V2_K = IQ4_NL_KV_PLANAR or _V2 in ("1", "true", "on", "k")
 IQ4_NL_KV_V2_V = IQ4_NL_KV_PLANAR or _V2 in ("1", "true", "on", "v")
 IQ4_NL_KV_FUSED_STORE = _env("VLLM_IQ4_NL_KV_FUSED_STORE") in ("1", "true", "on")
+# QK dot for IQ4_NL keys: "imma" (int8 tensor-core tl.dot, default) or "dp4a"
+# (CUDA-core dp4a over LUT-decoded words, as in the llama.cpp Pascal tile
+# kernel). PV is unchanged.
+IQ4_NL_KV_DOT_DP4A = _env("VLLM_IQ4_NL_KV_DOT") == "dp4a"
 
 
 @triton.jit
@@ -203,6 +207,159 @@ def score_iq4_int8_v2(
     return tl.sum(
         dots * (query_scale[:, :, None] * scale[:, None, :].to(tl.float32)), axis=0
     )
+
+
+@triton.jit
+def _dp4a(a, b, acc, EMULATE: tl.constexpr):
+    """Add the four signed byte products of int32 words a and b to acc."""
+    if EMULATE:
+        for s in tl.static_range(4):
+            acc += ((a << (24 - 8 * s)) >> 24) * ((b << (24 - 8 * s)) >> 24)
+        return acc
+    return tl.inline_asm_elementwise(
+        asm="dp4a.s32.s32 $0, $1, $2, $3;",
+        constraints="=r,r,r,r",
+        args=[a, b, acc],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _iq4_nl_level_emulated(code):
+    level = tl.zeros_like(code) - 127
+    level = tl.where(code == 1, -104, level)
+    level = tl.where(code == 2, -83, level)
+    level = tl.where(code == 3, -65, level)
+    level = tl.where(code == 4, -49, level)
+    level = tl.where(code == 5, -35, level)
+    level = tl.where(code == 6, -22, level)
+    level = tl.where(code == 7, -10, level)
+    level = tl.where(code == 8, 1, level)
+    level = tl.where(code == 9, 13, level)
+    level = tl.where(code == 10, 25, level)
+    level = tl.where(code == 11, 38, level)
+    level = tl.where(code == 12, 53, level)
+    level = tl.where(code == 13, 69, level)
+    level = tl.where(code == 14, 89, level)
+    return tl.where(code == 15, 113, level)
+
+
+@triton.jit
+def _iq4_nl_word_levels(word, EMULATE: tl.constexpr):
+    """Four code bytes in one int32 -> (low-nibble levels, high-nibble levels),
+    each four int8 levels packed in an int32 in the same byte order."""
+    if EMULATE:
+        lo = tl.zeros_like(word)
+        hi = tl.zeros_like(word)
+        for s in tl.static_range(4):
+            byte = (word >> (8 * s)) & 255
+            lo |= (_iq4_nl_level_emulated(byte & 15) & 255) << (8 * s)
+            hi |= (_iq4_nl_level_emulated(byte >> 4) & 255) << (8 * s)
+        return lo, hi
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+          .reg .b32 c, even, odd, pairs, sel, lo, hi, upper;
+          and.b32 c, $2, 0x0f0f0f0f;
+          and.b32 even, c, 0x00070007;
+          shr.b32 odd, c, 4;
+          and.b32 odd, odd, 0x00700070;
+          or.b32 pairs, even, odd;
+          prmt.b32 sel, pairs, 0, 0x4420;
+          prmt.b32 lo, 0xbfad9881, 0xf6eaddcf, sel;
+          prmt.b32 hi, 0x26190d01, 0x71594535, sel;
+          shl.b32 upper, c, 4;
+          prmt.b32 upper, upper, upper, 0xba98;
+          lop3.b32 $0, lo, hi, upper, 0xd8;
+          shr.b32 c, $2, 4;
+          and.b32 c, c, 0x0f0f0f0f;
+          and.b32 even, c, 0x00070007;
+          shr.b32 odd, c, 4;
+          and.b32 odd, odd, 0x00700070;
+          or.b32 pairs, even, odd;
+          prmt.b32 sel, pairs, 0, 0x4420;
+          prmt.b32 lo, 0xbfad9881, 0xf6eaddcf, sel;
+          prmt.b32 hi, 0x26190d01, 0x71594535, sel;
+          shl.b32 upper, c, 4;
+          prmt.b32 upper, upper, upper, 0xba98;
+          lop3.b32 $1, lo, hi, upper, 0xd8;
+        }
+        """,
+        constraints="=r,=r,r",
+        args=[word],
+        dtype=(tl.int32, tl.int32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _bit_or(a, b):
+    return a | b
+
+
+@triton.jit
+def _pack_words(bytes_, ROWS: tl.constexpr, WORDS: tl.constexpr):
+    """(ROWS, 4 * WORDS) values in [0, 255] -> (ROWS, WORDS) little-endian int32."""
+    shifts = tl.arange(0, 4) * 8
+    b = tl.reshape(bytes_.to(tl.int32), (ROWS, WORDS, 4)) << shifts[None, None, :]
+    return tl.reduce(b, 2, _bit_or)
+
+
+@triton.jit
+def score_iq4_dp4a(
+    q_rows,
+    q_valid,
+    rows,
+    valid,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PLANAR: tl.constexpr,
+    EMULATE: tl.constexpr = False,
+):
+    """IQ4_NL QK on CUDA cores: fp32 scores (BLOCK_M, BLOCK_N) for query rows
+    `q_rows` (natural dim order, any float dtype) against the key rows `rows`.
+
+    Per 32-dim group the query is quantized to int8 (absmax / 127, as in the
+    tensor-core path), packed four dims per int32, and dotted with dp4a
+    against the key code words decoded by one PRMT LUT pass per word, so each
+    code byte is loaded and decoded once.
+    """
+    d = tl.arange(0, 32)
+    j = tl.arange(0, 16)
+    scores = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for g in tl.static_range(HEAD_DIM // 32):
+        q = tl.load(
+            q_rows[:, None] + 32 * g + d[None, :], mask=q_valid[:, None], other=0.0
+        ).to(tl.float32)
+        amax = tl.max(tl.abs(q), axis=1)
+        q_scale = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+        q = q / q_scale[:, None]
+        if EMULATE:  # noqa: SIM108 (constexpr); round half to even, as rint
+            q = (q + 12582912.0) - 12582912.0
+        else:
+            q = tl.extra.cuda.libdevice.rint(q)
+        q = tl.clamp(q, -127.0, 127.0)
+        q_words = _pack_words(q.to(tl.int32) & 255, BLOCK_M, 8)
+        # Word w of a code group holds dims 4w..4w+3 (low nibbles) and
+        # 16+4w..16+4w+3 (high nibbles): pair them with query words w and 4+w.
+        q_lo, q_hi = tl.split(tl.permute(tl.reshape(q_words, (BLOCK_M, 2, 4)), 0, 2, 1))
+        scale_ptr, _ = _group_ptrs(rows, g, 0, HEAD_DIM=HEAD_DIM, PLANAR=PLANAR)
+        _, code_ptr = _group_ptrs(
+            rows[:, None], g, j[None, :], HEAD_DIM=HEAD_DIM, PLANAR=PLANAR
+        )
+        k_scale = tl.load(scale_ptr, valid, other=0)
+        codes = tl.load(code_ptr, valid[:, None], other=0)
+        k_lo, k_hi = _iq4_nl_word_levels(_pack_words(codes, BLOCK_N, 4), EMULATE)
+        acc = tl.zeros((BLOCK_M, BLOCK_N, 4), dtype=tl.int32)
+        acc = _dp4a(q_lo[:, None, :], k_lo[None, :, :], acc, EMULATE)
+        acc = _dp4a(q_hi[:, None, :], k_hi[None, :, :], acc, EMULATE)
+        dots = tl.sum(acc, axis=2).to(tl.float32)
+        scores += dots * (q_scale[:, None] * k_scale.to(tl.float32)[None, :])
+    return scores
 
 
 @triton.jit
