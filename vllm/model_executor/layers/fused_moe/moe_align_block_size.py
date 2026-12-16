@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import Literal, overload
 
 import torch
@@ -9,6 +10,9 @@ from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+
+# Lab opt-in: the one-launch paired alignment on SM80+ (Ampere), not only SM90.
+_PAIR_ALIGN_ANY_SM = os.environ.get("VLLM_ALEXCT_MOE_ALIGN_PAIR", "0") == "1"
 
 
 @overload
@@ -367,7 +371,10 @@ def moe_align_block_size_pair(
     # Bound the quadratic route comparison and per-CTA padding initialization.
     if not (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or (_PAIR_ALIGN_ANY_SM and current_platform.has_device_capability(80))
+        )
         and 0 < num_routes <= 64
         and max(block_size1, block_size2) <= 256
     ):
