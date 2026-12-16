@@ -26,6 +26,8 @@ Readers:
   `VLLM_IQ4_NL_KV_V2=k` / `=v` enable only the K or the V half.
 
 `VLLM_IQ4_NL_KV_FUSED_STORE=1` quantizes K and V in one writer launch.
+`VLLM_IQ4_NL_KV_SEARCH=7` makes the writer search group scales as llama.cpp's
+IQ4_NL quantizer does (same format; only the write gets slower).
 """
 
 import os
@@ -50,6 +52,8 @@ IQ4_NL_KV_FUSED_STORE = _env("VLLM_IQ4_NL_KV_FUSED_STORE") in ("1", "true", "on"
 # (CUDA-core dp4a over LUT-decoded words, as in the llama.cpp Pascal tile
 # kernel). PV is unchanged.
 IQ4_NL_KV_DOT_DP4A = _env("VLLM_IQ4_NL_KV_DOT") == "dp4a"
+# Writer scale search width (llama.cpp IQ4_NL uses 7); 0 keeps the one-shot fit.
+IQ4_NL_KV_SEARCH = int(_env("VLLM_IQ4_NL_KV_SEARCH") or 0)
 
 
 @triton.jit
@@ -244,6 +248,13 @@ def _iq4_nl_level_emulated(code):
     level = tl.where(code == 13, 69, level)
     level = tl.where(code == 14, 89, level)
     return tl.where(code == 15, 113, level)
+
+
+@triton.jit
+def _iq4_nl_level_any(code, EMULATE: tl.constexpr):
+    if EMULATE:
+        return _iq4_nl_level_emulated(code)
+    return _iq4_nl_level(code)
 
 
 @triton.jit
@@ -445,6 +456,8 @@ def _store_iq4_nl(
     HEAD_DIM: tl.constexpr,
     PLANAR: tl.constexpr = False,
     PAIR: tl.constexpr = False,
+    SEARCH: tl.constexpr = 0,
+    EMULATE: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -476,12 +489,28 @@ def _store_iq4_nl(
     active = tl.abs(signed_max) >= 1.0e-15
     initial_scale = tl.where(active, signed_max * (-1.0 / 127.0), 1.0)
     normalized = groups / initial_scale[:, None]
+    # x^2-weighted least-squares scale for the codes; SEARCH > 0 also tries
+    # 2 * SEARCH codings around the max-mapped one and keeps the best fit,
+    # then re-picks the codes at that scale (llama.cpp's IQ4_NL ntry search).
     codes = _iq4_nl_code(normalized)
-    levels = _iq4_nl_level(codes).to(tl.float32)
+    levels = _iq4_nl_level_any(codes, EMULATE).to(tl.float32)
     product = normalized * levels
     energy = tl.sum(product * product, axis=1)
     cross = tl.sum(product * normalized * normalized, axis=1)
-    fitted = initial_scale * (cross / tl.where(energy > 0.0, energy, 1.0))
+    if SEARCH > 0:
+        for t in tl.static_range(2 * SEARCH + 1):
+            shrink = (127.0 + SEARCH - t) / 127.0
+            levels = _iq4_nl_code(normalized * shrink)
+            product = normalized * _iq4_nl_level_any(levels, EMULATE).to(tl.float32)
+            energy_t = tl.sum(product * product, axis=1)
+            cross_t = tl.sum(product * normalized * normalized, axis=1)
+            better = cross_t * cross_t * energy > cross * cross * energy_t
+            energy = tl.where(better, energy_t, energy)
+            cross = tl.where(better, cross_t, cross)
+    fit = cross / tl.where(energy > 0.0, energy, 1.0)
+    if SEARCH > 0:
+        codes = _iq4_nl_code(normalized / tl.where(fit != 0.0, fit, 1.0)[:, None])
+    fitted = initial_scale * fit
     scale = tl.where(active, tl.clamp(fitted, -65504.0, 65504.0), 0.0)
     bits = scale.to(tl.float16).to(tl.uint16, bitcast=True)
 
@@ -533,6 +562,7 @@ def store_iq4_nl_kv_cache(
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[-1],
         PLANAR=IQ4_NL_KV_PLANAR if planar is None else planar,
+        SEARCH=IQ4_NL_KV_SEARCH,
         num_warps=4,
     )
 
@@ -578,6 +608,7 @@ def store_iq4_nl_kv_pair(
         HEAD_DIM=keys.shape[-1],
         PLANAR=IQ4_NL_KV_PLANAR if planar is None else planar,
         PAIR=True,
+        SEARCH=IQ4_NL_KV_SEARCH,
         num_warps=4,
     )
 
