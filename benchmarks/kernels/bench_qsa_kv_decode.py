@@ -9,13 +9,17 @@ QK dot modes with separate runs:
     python benchmarks/kernels/bench_qsa_kv_decode.py --kv iq4
     VLLM_IQ4_NL_KV_DOT=dp4a python benchmarks/kernels/bench_qsa_kv_decode.py --kv iq4
     python benchmarks/kernels/bench_qsa_kv_decode.py --kv fp8 --prefill-rows 4096
+    python benchmarks/kernels/bench_qsa_kv_decode.py --kv fp8 --sweep-prefill
+
+--sweep-prefill times each prefill (BLOCK_N, splits, warps) in --prefill-configs;
+the winner goes in VLLM_ALEXCT_QSA_PREFILL_CONFIG.
 """
 
 import argparse
 
 import torch
 
-from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.triton_utils import triton
 from vllm.v1.attention.ops.iq4_nl_kv import IQ4_NL_KV_DOT_DP4A, store_iq4_nl_kv_pair
 
@@ -71,27 +75,48 @@ def main():
     p.add_argument("--rows-per-req", type=int, default=3, help="1 + MTP drafts")
     p.add_argument("--decode-rows", type=int, nargs="*", default=[1, 3, 6])
     p.add_argument("--prefill-rows", type=int, nargs="*", default=[512, 4096])
+    p.add_argument("--sweep-prefill", action="store_true")
+    p.add_argument(
+        "--prefill-configs",
+        nargs="*",
+        default=[
+            f"{n},{s},{w}"
+            for n in (16, 32, 64, 128)
+            for s in (1, 2)
+            for w in (1, 2, 4, 8)
+        ],
+        help="BLOCK_N,SPLITS,WARPS",
+    )
     args = p.parse_args()
     dot = "dp4a" if IQ4_NL_KV_DOT_DP4A else "imma"
-    for prefill, row_list in ((False, args.decode_rows), (True, args.prefill_rows)):
-        for rows in row_list:
-            q, kc, vc, ids, table, reqs, gate, pos = build(args, rows)
-            kw = dict(output_gate=gate, positions=pos, compress_ratio=args.compress)
-            if args.kv == "iq4":
-                kw["iq4_nl"] = True
-            elif args.kv == "fp8":
-                kw.update(k_scale=1.0, v_scale=1.0)
+    runs = [(False, rows, None) for rows in args.decode_rows]
+    configs = args.prefill_configs if args.sweep_prefill else [None]
+    runs += [(True, rows, cfg) for rows in args.prefill_rows for cfg in configs]
+    for prefill, rows, cfg in runs:
+        if cfg:
+            qsa_ops._PREFILL_CONFIG_OVERRIDE = tuple(int(v) for v in cfg.split(","))
+        q, kc, vc, ids, table, reqs, gate, pos = build(args, rows)
+        kw = dict(output_gate=gate, positions=pos, compress_ratio=args.compress)
+        if args.kv == "iq4":
+            kw["iq4_nl"] = True
+        elif args.kv == "fp8":
+            kw.update(k_scale=1.0, v_scale=1.0)
 
-            def fn(q=q, kc=kc, vc=vc, ids=ids, t=table, r=reqs, kw=kw, pf=prefill):
-                qsa_sparse_paged_attention(q, kc, vc, ids, t, r, pf, **kw)
+        def fn(q=q, kc=kc, vc=vc, ids=ids, t=table, r=reqs, kw=kw, pf=prefill):
+            qsa_ops.qsa_sparse_paged_attention(q, kc, vc, ids, t, r, pf, **kw)
 
+        try:
             fn()
             ms = triton.testing.do_bench_cudagraph(fn, rep=200)
-            print(
-                f"kv={args.kv} dot={dot if args.kv == 'iq4' else '-'} "
-                f"{'prefill' if prefill else 'decode'} rows={rows} "
-                f"{ms * 1e3:.1f} us  {rows / ms * 1e3:.0f} rows/s"
-            )
+        except Exception as e:  # e.g. out of shared memory
+            print(f"prefill rows={rows} cfg={cfg} failed: {type(e).__name__}")
+            continue
+        print(
+            f"kv={args.kv} dot={dot if args.kv == 'iq4' else '-'} "
+            f"{'prefill' if prefill else 'decode'} rows={rows} "
+            f"{'cfg=' + cfg + ' ' if cfg else ''}"
+            f"{ms * 1e3:.1f} us  {rows / ms * 1e3:.0f} rows/s"
+        )
 
 
 if __name__ == "__main__":

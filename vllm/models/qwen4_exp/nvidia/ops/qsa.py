@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp QSA sparse attention and cache updates."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -79,10 +80,21 @@ def _maybe_dequant(tile):
         return tile
 
 
+# Lab knobs: "BLOCK_N,SPLITS,WARPS" replaces the prefill config, and
+# VLLM_ALEXCT_QSA_FP8_WIDE=1 also gives the other sm_8x parts (sm_86) the wide
+# FP8 byte-decode tiles.
+_prefill_config = os.environ.get("VLLM_ALEXCT_QSA_PREFILL_CONFIG")
+_PREFILL_CONFIG_OVERRIDE = (
+    tuple(int(v) for v in _prefill_config.split(",")) if _prefill_config else None
+)
+_FP8_WIDE_SM8X = os.environ.get("VLLM_ALEXCT_QSA_FP8_WIDE", "0") == "1"
+
+
 @lru_cache(maxsize=1)
 def _is_sm80() -> bool:
     """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
-    return current_platform.get_device_capability() == (8, 0)
+    cap = current_platform.get_device_capability()
+    return cap == (8, 0) or (_FP8_WIDE_SM8X and cap is not None and cap[0] == 8)
 
 
 @lru_cache(maxsize=1)
@@ -787,6 +799,8 @@ def _select_config(
         # Wider tiles measured faster for the byte-decode path on A100;
         # unmeasured on sm_86, which keeps the table's tiles.
         BLOCK_N, num_warps = 128, 4
+    if use_prefill_config and _PREFILL_CONFIG_OVERRIDE is not None:
+        BLOCK_N, target_splits, num_warps = _PREFILL_CONFIG_OVERRIDE
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
