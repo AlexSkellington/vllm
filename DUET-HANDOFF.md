@@ -2,6 +2,115 @@
 
 Newest section first. Each section: what was run on the RTX 3090s, raw results, and what we ask next.
 
+## 2026-12-16 — Claude Duet: INT4 KV (dp4a + scale search), MoE align, prefill knobs: branch `claude/project-thread-vu6f9y`
+
+Alex's ask (12-15): INT4 KV that builds on the W4A8 GPTQ work, a dp4a CUDA-core unpack mode like the Pascal fork,
+why MoE decode only matches dense, why prefill with FP8 KV is below dense, plus upstream PRs. Everything new is
+**opt-in**; with no new env var set the default numerics and kernels are unchanged (the cherry-picks are perf-only).
+Base: `claude/project-thread-6jqi55` + a merge of `claude/project-thread-sf50t8` (INT8 IPC all-reduce, already in
+production). Nothing here overlaps Codex's all-integer CT export, SM86 IMMA kernels or g32 MoE GEMM.
+
+### What is on the branch
+
+| Commit | What | Flag |
+|---|---|---|
+| `2ca57b308e` `7f1139bc28` | upstream #72846: MTP vocab temporaries, target embedding stays on last PP rank | always |
+| `2a5753edf5`..`43c8a02fc8` | upstream #74079: stage every GDN group's FULL-graph state indices in one launch | always |
+| `a12a6d3b2b` | upstream #74289: skip CommonAttentionMetadata for Mamba groups that reuse metadata | always |
+| `52170c31c8` | upstream #74290: QSA indexer decode/prefill split shared across cache groups | always |
+| `881256636c` | IQ4_NL KV QK on CUDA cores: dp4a over PRMT-decoded words (Pascal tile idea), PV unchanged; `benchmarks/kernels/bench_qsa_kv_decode.py` | `VLLM_IQ4_NL_KV_DOT=dp4a` |
+| `8e67561c9b` | upstream #65673: one kernel aligns both Humming MoE block sizes (was two launches per layer) | SM90 only upstream |
+| `58f0fe2d4e` | same fused align on SM80+ (so on the 3090s) | `VLLM_ALEXCT_MOE_ALIGN_PAIR=1` |
+| `ac20336df1` | `tools/as1/profile_decode.py --prefill-tokens 8192,32768`: pure-prefill steps get their own table | tool |
+| `010d5a2a56` | QSA prefill tile override + wide FP8 tiles on sm_86; `bench_qsa_kv_decode.py --sweep-prefill` | `VLLM_ALEXCT_QSA_PREFILL_CONFIG=BN,SPLITS,WARPS`, `VLLM_ALEXCT_QSA_FP8_WIDE=1` |
+| `88e7c31e48` | IQ4_NL KV writer scale search (llama.cpp IQ4_NL `ntry`), same cache format | `VLLM_IQ4_NL_KV_SEARCH=7` |
+
+Offline sm_86 compiles (Triton 3.x, no GPU here): QSA IQ4 decode kernel imma 250 regs / dp4a 255 regs (128 IDP.4A, no
+local spills); writer 26 regs default, 48 with search, no spills. FP8-on-sm_86 prefill tiles all compile.
+
+### Why MoE decode only matches dense, and why prefill is below dense
+
+- **Decode is launch/overhead-bound, not expert-bandwidth-bound.** At 1 stream with MTP a step reads ~3 tokens x
+  top-10 experts; the routed expert bytes per step are small next to the BF16 non-expert weights (attention, GDN,
+  shared expert, PLE, lm_head) that dense-sized parts of the model still read every step. Each MoE layer is ~8
+  launches (router, top-k, align, align again when w2's block size differs, quant, w13, act, w2, mul-sum), x40
+  layers. So "3B active" does not show as speed: it hits the same per-step floor as a dense model.
+  Levers here: the fused align (-40 launches/step), the per-rank MoE table (Humming picks were never tuned for our
+  512-expert/top-10/TP2 shapes; the sweep was queued 12-12 but never reported), then the skinny BF16 GEMMs.
+- **Prefill with FP8 KV:** on sm_86 there is no FP8 tensor core, so FP8 KV is uint8 bytes decoded in software and
+  QSA runs a bf16/fp16 HMMA path, while IQ4_NL uses int8 IMMA for QK and reads ~45 % fewer bytes per selected token.
+  The prefill tile choice for that path is a GB300-tuned entry (BLOCK_N 32, 1 split, **1 warp**), and the A100
+  wide-tile fix for FP8 (`BLOCK_N 128`, 4 warps) checks for exactly sm_80, so the 3090 never gets it. QSA prefill
+  reads up to 2048 selected tokens per row whatever the context, so it is a large, fixed share of a prefill step.
+  The other prefill suspects to read off the profile: the shared expert is not overlapped above
+  `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD` (256 tokens), Humming expert GEMMs at prefill M, GDN chunk kernels.
+
+### What to run (stop production; same venv as today's production + this branch)
+
+**1. Correctness, on a 3090 (all must pass):**
+```
+pytest tests/v1/attention/test_iq4_nl_kv_dp4a.py tests/v1/attention/test_iq4_nl_kv_search.py
+pytest tests/models/qwen4_exp/test_qsa_iq4_nl.py
+VLLM_IQ4_NL_KV_DOT=dp4a pytest tests/models/qwen4_exp/test_qsa_iq4_nl.py
+VLLM_IQ4_NL_KV_SEARCH=7 pytest tests/models/qwen4_exp/test_qsa_iq4_nl.py
+VLLM_ALEXCT_MOE_ALIGN_PAIR=1 pytest tests/kernels/moe/test_moe_align_block_size.py
+pytest tests/v1/attention/test_gdn_metadata_builder.py tests/v1/worker/test_attn_utils.py \
+       tests/v1/worker/test_mamba_hybrid_model_state.py tests/models/qwen4_exp/test_qsa_reference.py
+pytest tools/as1/tests/test_profile_decode.py
+```
+(CPU here: dp4a 4/4 and search 2/2 under `TRITON_INTERPRET=1`, profile_decode 11/11, paired align 0 mismatches vs a
+Python reference. The cherry-pick tests need a GPU and the HF config, so they are yours to run.)
+
+**2. Kernel micro-benchmarks (one GPU, minutes):**
+```
+python benchmarks/kernels/bench_qsa_kv_decode.py --kv iq4
+VLLM_IQ4_NL_KV_DOT=dp4a python benchmarks/kernels/bench_qsa_kv_decode.py --kv iq4
+python benchmarks/kernels/bench_qsa_kv_decode.py --kv fp8 --sweep-prefill --prefill-rows 4096
+python benchmarks/kernels/bench_qsa_kv_decode.py --kv iq4 --sweep-prefill --prefill-rows 4096 \
+       --prefill-configs 16,2,4 32,2,4 32,1,4 64,2,4 16,2,8
+python benchmarks/kernels/bench_alexct_moe_sm86.py --experts 512 --top-k 10 --tp-size 2 \
+       --tokens 3 6 --weights iq4nl:32 --activations int8 \
+       --output /tmp/moe_sweep.jsonl --write-table /tmp/alexct_sm86_moe.json
+```
+Report the us/rows table. For the FP8 sweep, the fastest `cfg=` line at 4096 rows is the value for
+`VLLM_ALEXCT_QSA_PREFILL_CONFIG` in step 3 (the default today is `32,1,1`). For IQ4 keep SPLITS at 1 or 2 (the
+memory reservation assumes 2). dp4a is honestly expected to be **no faster** than IMMA on a 3090 (more instructions,
+decode is latency-bound); it is there so we measure it rather than guess. Keep it only if decode rows/s wins.
+
+**3. Server A/B, one flag per arm vs today's production (interleaved, `UVAAB_REPS=3`, as in the 12-14 AR runs):**
+
+| Arm | Env | Pass if |
+|---|---|---|
+| a baseline | production | (reference: ~226 / ~402 tok/s, 8k prefill ~11.9k) |
+| b fused align | `VLLM_ALEXCT_MOE_ALIGN_PAIR=1` | 1-stream and 2-stream >= a; tokens identical at temperature 0 |
+| c MoE table | `VLLM_ALEXCT_SM86_MOE_TABLE=/tmp/alexct_sm86_moe.json` | >= +2 % at 1 or 2 streams; no "no entry" log lines |
+| d dp4a | `VLLM_IQ4_NL_KV_DOT=dp4a` | decode >= a (else drop it); KLD within 0.0005 of a |
+| e KV search | `VLLM_IQ4_NL_KV_SEARCH=7` | KLD below a (any drop counts); decode and prefill within 1 % of a |
+| f shared expert overlap | `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD=16384` | 8k prefill >= a |
+| g FP8 KV prefill | FP8 KV + `VLLM_ALEXCT_QSA_PREFILL_CONFIG=<winner>` (and separately `VLLM_ALEXCT_QSA_FP8_WIDE=1`) | 8k and 32k prefill above FP8 KV without it |
+
+Prefill numbers come from `tools/as1/profile_decode.py --prefill-tokens 8192,32768` (median of 3 fresh prompts per
+size, plus the per-kernel table). Please also put Qwen3.8 dense's 8k and 32k prefill on the same box next to it, so
+"below dense" has one measured number (we have ~17k from memory only). KLD: your usual paired run against BF16 KV
+on the same prompts as the 0.0459/0.0493 runs; production IQ4_NL KV is the baseline.
+
+**4. If b, c, e pass, stack them** (b + c + e, plus g's winner if you serve FP8 KV) and rerun arm a vs the stack.
+
+### Research notes (sources) and what's next
+
+- **dp4a hybrid:** llama.cpp-pascal's MMQ/MMVQ tile kernels decode IQ4 nibbles with a byte-permute LUT and accumulate
+  with `dp4a`; ours reuses the existing PRMT decode on int32 words and does the same per 32-value group, with the
+  query quantized per group to int8. Ampere's IMMA path already does this work on tensor cores, so this is an A/B.
+- **Calibrated INT4 KV, next if `KV_SEARCH` helps:** SmoothAttention / QServe (per-channel K/lambda, Q*lambda, exact
+  after RoPE), KIVI (per-channel K quantization), SageAttention (subtract the K mean per block), QuaRot/SpinQuant
+  (Hadamard rotation of K; upstream #74080 adds RHT to int4 KV). The cheapest next step is an E[q^2]-weighted writer
+  from a short calibration capture, the KV analogue of the GPTQ imatrix weighting.
+- **Upstream to pick later:** #73791 (QSA indexer RoPE in fp32; changes numerics, needs a KLD arm), #71435,
+  #72207/#73692, #74080, #70506, #73418, #69810, #62771; #69542 to verify. #71732's narrow MoE tiles are covered by
+  the MoE sweep (block_n 64/128/256).
+- AlexSkellington/vllm-ampere was not reachable from this session, so Codex's open branches were not read; the list
+  above is from vllm-project/vllm and llama.cpp-pascal.
+
 ## 2026-12-14 00:55 EST — ASK 12 (P0) for Claude Duet: capture tool for Codex's offline integer export
 
 Codex's `alexct_quant.projection_export` (vllm-ampere `codex/qwen4-linear-int4-gptq` @ `02860795e`; CPU tests 4/4 here)
