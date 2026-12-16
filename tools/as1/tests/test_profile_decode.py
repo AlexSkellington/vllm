@@ -403,3 +403,20 @@ def test_host_cpu_snapshot_of_this_process():
     snap = pd.snapshot_cpu(os.getpid())
     assert any(pid == os.getpid() for pid, _ in snap)
     assert pd.cpu_delta(snap, snap) == []
+
+
+def test_pure_prefill_steps_group_by_tokens(tmp_path):
+    events = []
+    for rank, pid in enumerate(PIDS):
+        for i in range(3):
+            r, a, k = _step_events(pid, i * STEP_US, 1)
+            r[0] = (r[0][0], r[0][1], "execute_context_1(512)_generation_0(0)")
+            events.append((rank, pid, pid, r, a, k))
+        t = 3 * STEP_US
+        tail = [(t, t + 100, "execute_context_0(0)_generation_1(3)")]
+        events.append((rank, pid, pid, tail, [], []))
+    trace = pd.load_trace(_write_sqlite(tmp_path / "p.sqlite", events))
+    groups = _groups(trace)
+    assert list(groups) == [-512]
+    assert groups[-512].steps == 6 and groups[-512].gen_tokens == 6 * 512
+    assert "Prefill, 512 tokens/step" in pd.render(trace, groups)

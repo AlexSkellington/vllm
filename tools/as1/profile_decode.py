@@ -720,12 +720,19 @@ def aggregate(
     for proc, steps in steps_by_proc.items():
         pstarts = [r.start for r in phase_ranges.get(proc, [])]
         for idx, s in enumerate(steps):
-            if not s.is_decode or not s.kernels:
+            # Decode steps group by streams; pure prefill steps by -tokens.
+            if s.is_decode:
+                key, tokens = s.gen_reqs, s.gen_tokens
+            elif s.ctx_reqs and not s.gen_reqs:
+                key, tokens = -s.ctx_tokens, s.ctx_tokens
+            else:
                 continue
-            g = groups.setdefault(s.gen_reqs, GroupStats(s.gen_reqs))
+            if not s.kernels:
+                continue
+            g = groups.setdefault(key, GroupStats(key))
             g.steps += 1
             g.ranks.add(proc)
-            g.gen_tokens += s.gen_tokens
+            g.gen_tokens += tokens
             g.period.append(s.next_start - s.start)
             first = min(k.start for k, *_ in s.kernels)
             nxt = steps[idx + 1] if idx + 1 < len(steps) else None
@@ -799,7 +806,7 @@ def render(
     labels_used: bool = False,
     top_names: int = 2,
 ) -> str:
-    lines = [f"## Decode profile: `{Path(trace.source).name}`", ""]
+    lines = [f"## Decode/prefill profile: `{Path(trace.source).name}`", ""]
     if not groups:
         lines += [
             (
@@ -828,12 +835,17 @@ def render(
 
         busy = _med(g.busy)
         gpu_period = _med(g.gpu_period)
-        lines += [
-            (
+        if streams < 0:
+            title = f"### Prefill, {-streams} tokens/step: {n:.0f} steps x {ranks} "
+            title += f"rank(s), GPU {-streams / max(busy, 1) * 1e9:.0f} tok/s busy"
+        else:
+            title = (
                 f"### {streams} stream{'s' if streams != 1 else ''}: "
                 f"{n:.0f} decode steps x {ranks} rank(s), "
                 f"{g.gen_tokens / g.steps:.1f} scheduled tokens/step"
-            ),
+            )
+        lines += [
+            title,
             "",
             "| per step (median, per rank) | value |",
             "|---|---|",
@@ -1071,7 +1083,7 @@ def drive(args: argparse.Namespace, engine_argv: list[str]) -> None:
         ignore_eos=True,
         temperature=args.temperature,
     )
-    streams = [int(s) for s in args.streams.split(",")]
+    streams = [int(s) for s in args.streams.split(",") if s]
     host: dict[str, dict] = {}
     profiling = False
     counter = 0
@@ -1116,6 +1128,29 @@ def drive(args: argparse.Namespace, engine_argv: list[str]) -> None:
         engine.abort_request(ids)
         while engine.has_unfinished_requests():
             engine.step()
+    rng = __import__("random").Random(0)
+    prefill = [int(x) for x in args.prefill_tokens.split(",") if x]
+    if prefill and args.profiler != "none" and not profiling:
+        llm.start_profile()
+        profiling = True
+    for n in prefill:
+        rates = []
+        for rep in range(args.prefill_reps):
+            # Fresh random ids per request so prefix caching cannot help.
+            ids = [rng.randrange(1000, 100000) for _ in range(n)]
+            rid = f"prefill-{n}-{rep}"
+            engine.add_request(
+                rid, {"prompt_token_ids": ids}, SamplingParams(max_tokens=1)
+            )
+            t0 = time.perf_counter()
+            while engine.has_unfinished_requests():
+                engine.step()
+            rates.append(n / (time.perf_counter() - t0))
+        print(
+            f"[profile_decode] prefill {n} tokens: {statistics.median(rates):.0f} "
+            f"tok/s median of {len(rates)} (max {max(rates):.0f})",
+            flush=True,
+        )
     if profiling:
         llm.stop_profile()
     if args.host_cpu:
@@ -1152,6 +1187,10 @@ def _drive_cmd(
         str(args.warmup_tokens),
         "--temperature",
         str(args.temperature),
+        "--prefill-tokens",
+        args.prefill_tokens,
+        "--prefill-reps",
+        str(args.prefill_reps),
     ]
     if args.prompt_file:
         cmd += ["--prompt-file", args.prompt_file]
@@ -1276,6 +1315,13 @@ def main(argv: list[str] | None = None) -> None:
         sp.add_argument("--warmup-tokens", type=int, default=64)
         sp.add_argument("--temperature", type=float, default=0.0)
         sp.add_argument("--prompt-file")
+        sp.add_argument(
+            "--prefill-tokens",
+            default="",
+            help="after decode, time and profile single prompts of these "
+            "lengths (e.g. 8192,32768); their steps are reported as Prefill",
+        )
+        sp.add_argument("--prefill-reps", type=int, default=3)
 
     r = sub.add_parser("run", help="profile decode (engine args after --)")
     common_run(r)
